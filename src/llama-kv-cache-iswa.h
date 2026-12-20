@@ -3,6 +3,10 @@
 #include "llama-kv-cache.h"
 
 #include <vector>
+#include <functional>
+
+struct llama_memory_phase_cache_identity;
+struct llama_memory_bounded_kv_layout;
 
 //
 // llama_kv_cache_iswa
@@ -13,6 +17,11 @@
 
 class llama_kv_cache_iswa : public llama_memory_i {
 public:
+    // Quote the owned local-layer roots with stock window/headroom padding, before allocating their persistent lease.
+    static bool bounded_storage_requirements(const llama_hparams & hparams, const llama_memory_params & params,
+            const llama_cparams & cparams, ggml_backend_buffer_type_t buft,
+            llama_memory_phase_cache_identity identity, llama_memory_bounded_kv_layout & output) noexcept;
+
     llama_kv_cache_iswa(
             const llama_model & model,
                          bool   no_alloc,
@@ -28,7 +37,7 @@ public:
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
-        const  layer_share_cb & share);
+        const  layer_share_cb & share, const llama_memory_params * stream = nullptr);
 
     llama_kv_cache_iswa(
             const llama_model & model,
@@ -46,7 +55,42 @@ public:
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
-        const  layer_share_cb & share);
+        const  layer_share_cb & share, const llama_memory_params * stream = nullptr);
+
+    llama_kv_cache_iswa(
+            const llama_model & model,
+                    ggml_type   type_k,
+                    ggml_type   type_v,
+                         bool   v_trans,
+                         bool   offload,
+                         bool   swa_full,
+                         bool   unified,
+                     uint32_t   kv_size,
+                     uint32_t   n_seq_max,
+                     uint32_t   n_ubatch,
+                     uint32_t   n_pad,
+               llama_memory_t   mem_other,
+        const layer_filter_cb & filter,
+        const  layer_reuse_cb & reuse,
+        const  layer_share_cb & share, const llama_memory_params * stream = nullptr);
+
+    llama_kv_cache_iswa(
+            const llama_model & model,
+            const llama_hparams & hparams,
+                    ggml_type   type_k,
+                    ggml_type   type_v,
+                         bool   v_trans,
+                         bool   offload,
+                         bool   swa_full,
+                         bool   unified,
+                     uint32_t   kv_size,
+                     uint32_t   n_seq_max,
+                     uint32_t   n_ubatch,
+                     uint32_t   n_pad,
+               llama_memory_t   mem_other,
+        const layer_filter_cb & filter,
+        const  layer_reuse_cb & reuse,
+        const  layer_share_cb & share, const llama_memory_params * stream = nullptr);
 
     ~llama_kv_cache_iswa() = default;
 
@@ -87,14 +131,18 @@ public:
     // llama_kv_cache_iswa specific API
     //
 
-    llama_kv_cache * get_base() const;
-    llama_kv_cache * get_swa () const;
+    llama_kv_cache * get_base() const { return kv_base.get(); }
+    llama_kv_cache * get_swa () const { return kv_swa.get(); }
+
+    void bind_group_remove(std::function<bool(llama_seq_id, llama_pos, llama_pos,
+            const std::function<bool()> &)> remove) { group_remove = std::move(remove); }
 
 private:
     const bool unified;
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;
+    std::function<bool(llama_seq_id, llama_pos, llama_pos, const std::function<bool()> &)> group_remove;
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {

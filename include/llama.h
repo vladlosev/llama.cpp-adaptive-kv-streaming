@@ -437,6 +437,21 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+        // Legacy serial CUDA KV pool; excludes compute, producer and attention workspaces. Zero disables this option.
+        size_t kv_stream_pool_bytes;
+        // Exact device-local parent shared by phase compute and participating memory consumers.
+        // Mutually exclusive with kv_stream_pool_bytes; zero disables the shared-budget path.
+        size_t shared_device_memory_bytes;
+        // Experimental: reserve one separate MTP logical host cache in the target's physical KV policy.
+        uint32_t kv_stream_auxiliary_layers;
+        // Explicit target verification query bound, independent of recurrent snapshots; zero keeps the inferred profile.
+        // Initially supported for serial streamed Gemma4 targets with 1-4 queries that fit n_ubatch.
+        uint32_t kv_stream_verify_max;
+        // Store recurrent rollback snapshots in host RAM; current state stays on its native device.
+        bool recurrent_rollback_ram;
+        // Use qualified FP32 GDN update logs; unsupported operators retain native storage.
+        bool recurrent_rollback_compact;
+        bool recurrent_rollback_auto; // Choose a provider only at drained selected-group boundaries.
     };
 
     struct llama_model_tensor_override {
@@ -1141,6 +1156,14 @@ extern "C" {
     // Set whether to use causal attention or not
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
+    // Explicit request phase for the experimental KV consumer; a one-token prompt is not necessarily decode.
+    LLAMA_API void llama_set_kv_stream_decode(struct llama_context * ctx, bool decode);
+    // Experimental serial MTP-on-adaptive-KV lease lifecycle. These are no-ops
+    // when the target did not reserve an auxiliary MTP cache. The caller must
+    // serialize target and draft execution and release before target rollback.
+    LLAMA_API bool llama_kv_stream_mtp_prepare(struct llama_context * ctx, uint32_t future_tokens);
+    LLAMA_API bool llama_kv_stream_mtp_release(struct llama_context * ctx);
+
 
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);

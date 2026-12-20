@@ -4,6 +4,14 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-kv-stream-logical-cache.h"
+#include "llama-kv-stream-model.h"
+#include "llama-kv-stream-positions.h"
+#include "llama-kv-stream-mtp-proxy.h"
+#include "llama-memory-bounded-kv.h"
+#include "llama-context-memory.h"
+#include "ggml-alloc.h"
+#include "../ggml/src/ggml-kv-stream-device.h"
 
 #include <algorithm>
 #include <cassert>
@@ -16,6 +24,357 @@
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
+}
+
+bool llama_kv_cache::protect_shared_views() {
+    if (!other || n_stream!=1 || n_seq_max!=other->n_seq_max || v_trans || group_stream || kv_stream || mtp_proxy ||
+            bounded_pending || full_pending || bounded_lease || shared_read_metadata || layers.empty() ||
+            layers.size()>LLAMA_MAX_LAYERS || !ctxs_bufs.empty() || v_cells_impl!=other->v_cells_impl) return false;
+    try {
+        ggml_context_ptr metadata(ggml_init({4096+4*layers.size()*ggml_tensor_overhead(),nullptr,true}));
+        if (!metadata) return false;
+        auto replacement=layers;
+        for (auto & layer : replacement) {
+            if (!layer.k || !layer.v || !layer.k->buffer || !layer.v->buffer) return false;
+            layer.k=ggml_view_tensor(metadata.get(),layer.k);layer.v=ggml_view_tensor(metadata.get(),layer.v);
+            if (ggml_backend_view_init(layer.k)!=GGML_STATUS_SUCCESS || ggml_backend_view_init(layer.v)!=GGML_STATUS_SUCCESS) return false;
+            layer.k_stream={ggml_view_2d(metadata.get(),layer.k,layer.k->ne[0],layer.k->ne[1],layer.k->nb[1],0)};
+            layer.v_stream={ggml_view_2d(metadata.get(),layer.v,layer.v->ne[0],layer.v->ne[1],layer.v->nb[1],0)};
+            if (ggml_backend_view_init(layer.k_stream[0])!=GGML_STATUS_SUCCESS ||
+                    ggml_backend_view_init(layer.v_stream[0])!=GGML_STATUS_SUCCESS) return false;
+        }
+        shared_read_metadata=std::move(metadata);layers.swap(replacement);return true;
+    } catch (const std::bad_alloc &) {return false;}
+}
+
+bool llama_kv_cache::attach_shared_stream_reader(llama_context_memory & parent,uint32_t max_queries) {
+    if (!other || n_swa || n_seq_max != 1 || n_stream != 1 || v_trans || kv_stream || mtp_proxy ||
+            bounded_pending || shared_read_metadata || layers.empty() || layers.size() > LLAMA_MAX_LAYERS || !other->kv_stream) return false;
+    try {
+        auto * source=other->kv_stream.get();
+        const auto & shape=source->host()->config().shape;
+        const llama_memory_cache_format format{ggml_type(shape.type_k),ggml_type(shape.type_v),
+            uint32_t(shape.head_dim_k),uint32_t(shape.head_dim_v),uint32_t(shape.heads),false};
+        ggml_context_ptr metadata(ggml_init({4096+2*layers.size()*ggml_tensor_overhead(),nullptr,true}));
+        if (!metadata) return false;
+        auto replacement=layers;
+        std::vector<std::unique_ptr<llama_kv_stream_read_proxy>> readers;
+        for (auto & layer : replacement) {
+            size_t ordinal=0;
+            for (;ordinal<other->layers.size();++ordinal) {
+                const auto & candidate=other->layers[ordinal];
+                if (candidate.k == layer.k && candidate.v == layer.v) break;
+            }
+            if (ordinal == other->layers.size() || layer.k->type != format.key_type || layer.v->type != format.value_type ||
+                    hparams.n_embd_head_k(layer.il) != format.key_head_dim ||
+                    hparams.n_embd_head_v(layer.il) != format.value_head_dim ||
+                    hparams.n_head_kv(layer.il) != format.kv_heads) return false;
+            auto reader=llama_kv_stream_read_proxy::create(*source,parent,uint32_t(ordinal),format,
+                hparams.n_head(layer.il),max_queries);
+            if (!reader) return false;
+            layer.k=reader->key(); layer.v=reader->value();
+            layer.k_stream={ggml_view_2d(metadata.get(),layer.k,layer.k->ne[0],layer.k->ne[1],layer.k->nb[1],0)};
+            layer.v_stream={ggml_view_2d(metadata.get(),layer.v,layer.v->ne[0],layer.v->ne[1],layer.v->nb[1],0)};
+            if (ggml_backend_view_init(layer.k_stream[0]) != GGML_STATUS_SUCCESS ||
+                    ggml_backend_view_init(layer.v_stream[0]) != GGML_STATUS_SUCCESS) return false;
+            readers.push_back(std::move(reader));
+        }
+        shared_readers=std::move(readers);
+        shared_read_metadata=std::move(metadata);
+        layers.swap(replacement);
+        return true;
+    } catch (const std::bad_alloc &) { return false; }
+}
+
+bool llama_kv_cache::arm_shared_stream_reader() {
+    if (shared_readers.empty()) return false;
+    for (auto & reader : shared_readers) if (!reader->arm()) {
+        release_shared_stream_reader();
+        return false;
+    }
+    // Only the next full graph source owns lookahead. Later sources can replace the intent when reached.
+    try {
+        if (!shared_readers.front()->prefetch(1) && !shared_readers.front()->ready()) {
+            release_shared_stream_reader(); return false;
+        }
+    } catch (...) { release_shared_stream_reader(); throw; }
+    return true;
+}
+
+bool llama_kv_cache::shared_stream_consumer(uint32_t queries,llama_kv_stream_next_consumer & output) const noexcept {
+    return !shared_readers.empty() && shared_readers.front()->next_consumer(queries,output);
+}
+
+bool llama_kv_cache::release_shared_stream_reader() noexcept {
+    for (auto & reader : shared_readers) if (!reader->disarm()) return false;
+    return true;
+}
+
+bool llama_kv_cache::attach_shared_bounded_reader(const llama_memory_bounded_kv_read & source) {
+    if (!source || !other || !n_swa || !n_seq_max || n_seq_max>LLAMA_MAX_SEQ || n_stream != 1 || v_trans || kv_stream || mtp_proxy ||
+            bounded_pending || shared_read_metadata || !other->bounded_lease || layers.empty() ||
+            layers.size() > LLAMA_MAX_LAYERS || source.layout()->allocation.capacity_rows != get_size()) return false;
+    if (n_seq_max>1 && (n_seq_max!=other->n_seq_max || other->storage_selected_sequences.empty() ||
+            source.layout()->cache.sequence_capacity!=other->storage_selected_sequences.size())) return false;
+    try {
+        ggml_context_ptr metadata(ggml_init({4096+4*layers.size()*ggml_tensor_overhead(),nullptr,true}));
+        if (!metadata) return false;
+        auto replacement=layers;
+        std::vector<uint32_t> ids;
+        auto read=std::make_unique<llama_memory_bounded_kv_read>();
+        for (auto & layer : replacement) {
+            const auto root=std::find_if(other->layers.begin(),other->layers.end(),[&](const kv_layer & candidate) {
+                return candidate.k == layer.k && candidate.v == layer.v;
+            });
+            if (root == other->layers.end() || !layer.k || !layer.v || layer.k->ne[0] != hparams.n_embd_k_gqa(layer.il) ||
+                    layer.v->ne[0] != hparams.n_embd_v_gqa(layer.il) ||
+                    !source.bind_layer_views(metadata.get(),root->il,root->k,root->v,layer.k,layer.v)) return false;
+            layer.k_stream={ggml_view_2d(metadata.get(),layer.k,layer.k->ne[0],layer.k->ne[1],layer.k->nb[1],0)};
+            layer.v_stream={ggml_view_2d(metadata.get(),layer.v,layer.v->ne[0],layer.v->ne[1],layer.v->nb[1],0)};
+            if (ggml_backend_view_init(layer.k_stream[0]) != GGML_STATUS_SUCCESS ||
+                    ggml_backend_view_init(layer.v_stream[0]) != GGML_STATUS_SUCCESS) return false;
+            ids.push_back(root->il);
+        }
+        shared_bounded_source=source.layout()->cache.identity.id;
+        shared_bounded_generation=source.layout()->cache.identity.generation;
+        shared_bounded_buffer=source.buffer();
+        shared_bounded_layers=std::move(ids);
+        shared_bounded_read=std::move(read);
+        shared_read_metadata=std::move(metadata);
+        layers.swap(replacement);
+        return true;
+    } catch (const std::bad_alloc &) { return false; }
+}
+
+bool llama_kv_cache::arm_shared_bounded_reader(const llama_memory_bounded_kv_read & source) noexcept {
+    if (!source || !shared_bounded_read || source.buffer() != shared_bounded_buffer ||
+            source.layout()->cache.identity.id != shared_bounded_source ||
+            source.layout()->cache.identity.generation < shared_bounded_generation || shared_bounded_layers.size() != layers.size()) return false;
+    for (size_t i=0;i<layers.size();++i)
+        if (!source.contains_layer(shared_bounded_layers[i],layers[i].k,layers[i].v)) return false;
+    *shared_bounded_read=source;
+    shared_bounded_generation=source.layout()->cache.identity.generation;
+    return true;
+}
+
+void llama_kv_cache::release_shared_bounded_reader() noexcept {
+    if (shared_bounded_read) shared_bounded_read->reset();
+}
+
+bool llama_kv_cache::describe_bounded_storage(uint64_t identity,uint64_t generation,uint32_t history_rows,
+        uint32_t headroom_rows,llama_memory_bounded_kv_layout & output) const {
+    if (bounded_pending || !n_swa || (!n_seq_max || n_seq_max>LLAMA_MAX_SEQ) || n_stream != 1 || layers.empty() || ctxs_bufs.bufs.size() != 1 ||
+            other || kv_stream || attached_mtp_cache) return false;
+    const auto & first=layers.front();
+    if (!first.k || !first.v) return false;
+    auto * buffer=ctxs_bufs.bufs.front().second.get();
+    if (!buffer) return false;
+    for (const auto & layer : layers)
+        if (!layer.k || !layer.v || layer.k->buffer != buffer || layer.v->buffer != buffer) return false;
+    llama_memory_cache_requirement cache;
+    cache.identity={identity,generation}; cache.role=llama_memory_cache_role::bounded_resident;
+    cache.layers=uint32_t(layers.size()); cache.history_rows=history_rows;
+    cache.window_rows=n_swa; cache.headroom_rows=headroom_rows; cache.row_padding=256;
+    cache.sequence_capacity=storage_selected_sequences.empty() ? n_seq_max : uint32_t(storage_selected_sequences.size());
+    cache.format={first.k->type,first.v->type,hparams.n_embd_head_k(first.il),hparams.n_embd_head_v(first.il),
+        hparams.n_head_kv(first.il),v_trans};
+    const auto kr=ggml_row_size(first.k->type,first.k->ne[0]), vr=ggml_row_size(first.v->type,first.v->ne[0]);
+    if (kr > SIZE_MAX-vr) return false;
+    cache.row_bytes=kr+vr;
+    llama_memory_bounded_kv_layout next;
+    if (!llama_memory_bounded_kv_layout_make(cache,get_layer_ids(),ggml_backend_buffer_get_type(buffer),next) ||
+            next.allocation.capacity_rows != get_size() || next.allocation.bytes != ggml_backend_buffer_get_size(buffer)) return false;
+    const auto base=uintptr_t(ggml_backend_buffer_get_base(buffer));
+    if (!base || next.allocation.bytes > UINTPTR_MAX-base) return false;
+    for (size_t i=0;i<layers.size();++i) {
+        const auto & layer=layers[i]; const auto & placement=next.layers[i];
+        if (hparams.n_embd_head_k(layer.il) != cache.format.key_head_dim ||
+                hparams.n_embd_head_v(layer.il) != cache.format.value_head_dim ||
+                hparams.n_head_kv(layer.il) != cache.format.kv_heads ||
+                layer.k->type != cache.format.key_type || layer.v->type != cache.format.value_type ||
+                !ggml_is_contiguous(layer.k) || !ggml_is_contiguous(layer.v) || layer.k->ne[2] != 1 || layer.v->ne[2] != 1 ||
+                ggml_nbytes(layer.k) != placement.k_bytes || ggml_nbytes(layer.v) != placement.v_bytes ||
+                uintptr_t(layer.k->data) != base+placement.k_offset || uintptr_t(layer.v->data) != base+placement.v_offset) return false;
+    }
+    output=std::move(next); return true;
+}
+
+struct llama_kv_cache::bounded_parking_state {
+    std::vector<std::vector<uint8_t>> rows;
+    bool restoring = false;
+};
+
+bool llama_kv_cache::bounded_storage_pending() const noexcept { return bounded_pending || bool(parked_bounded); }
+
+bool llama_kv_cache::bind_bounded_storage(ggml_backend_memory_lease_t lease) {
+    if (!lease || !n_swa || (!n_seq_max || n_seq_max>LLAMA_MAX_SEQ) || n_stream != 1 || other || kv_stream || attached_mtp_cache ||
+            layers.empty() || ctxs_bufs.bufs.size() != 1) return false;
+    if (!bounded_pending) {
+        ggml_backend_memory_region old{}, next{};
+        return bounded_lease && ggml_backend_memory_lease_get_region(bounded_lease.get(),&old) &&
+            ggml_backend_memory_lease_get_region(lease,&next) &&
+            ggml_backend_memory_lease_buffer(bounded_lease.get()) == ggml_backend_memory_lease_buffer(lease) &&
+            old.id == next.id && old.offset == next.offset && old.size == next.size &&
+            old.alignment == next.alignment && old.flags == next.flags;
+    }
+    if (parked_bounded && !parked_bounded->restoring) return false;
+    if (!parked_bounded) for (const auto & cells : v_cells) if (cells.get_used()) return false;
+    try {
+        auto * buffer=ggml_backend_memory_lease_buffer(lease);
+        auto * buft=ggml_backend_buffer_get_type(ctxs_bufs.bufs.front().second.get());
+        ggml_backend_memory_region region{};
+        if (!buffer || ggml_backend_buffer_get_type(buffer) != buft ||
+                !ggml_backend_memory_lease_get_region(lease,&region) ||
+                !(region.flags&GGML_BACKEND_MEMORY_REGION_PERSISTENT)) return false;
+        std::vector<ggml_tensor *> roots;
+        for (const auto & layer : layers) { roots.push_back(layer.k); roots.push_back(layer.v); }
+        const auto bytes=ggml_backend_buft_get_alloc_size_n(buft,roots.data(),int(roots.size()));
+        if (!bytes || region.size != bytes || ggml_backend_buffer_get_size(buffer) != bytes) return false;
+        const auto ids=get_layer_ids();
+        const layer_filter_cb filter=[&](int32_t il) { return std::find(ids.begin(),ids.end(),uint32_t(il)) != ids.end(); };
+        llama_memory_params params{};
+        params.type_k=type_k(); params.type_v=type_v(); params.bounded_cache_lease=lease;
+        params.kv_stream_selected_sequences=storage_selected_sequences;
+        // Reuse native tensor initialization so stateful backends keep metadata at its final address.
+        llama_kv_cache next(model,ctxs_bufs.no_alloc,hparams,params.type_k,params.type_v,v_trans,true,true,get_size(),n_seq_max,
+            n_swa,swa_type,nullptr,filter,nullptr,nullptr,"",&params);
+        if (next.get_layer_ids() != ids || next.ctxs_bufs.bufs.size() != 1 || !retired_storage_metadata.empty()) return false;
+        retired_storage_metadata.swap(ctxs_bufs.bufs);
+        ctxs_bufs.bufs.swap(next.ctxs_bufs.bufs);
+        attn_rot_bufs.bufs.swap(next.attn_rot_bufs.bufs);
+        layers.swap(next.layers);
+        map_layer_ids.swap(next.map_layer_ids);
+        bounded_lease.swap(next.bounded_lease);
+        bounded_pending=false;
+        return true;
+    } catch (...) { return false; }
+}
+
+bool llama_kv_cache::bind_group_model(std::unique_ptr<llama_kv_stream_group_model> & candidate,
+        const llama_kv_stream_slot_projection & projection) {
+    if (!full_pending || n_swa || n_stream!=1 || other || v_trans || kv_stream || group_stream || attached_mtp_cache ||
+            layers.empty() || ctxs_bufs.bufs.size()!=1 || !retired_storage_metadata.empty() || !candidate ||
+            !candidate->accepts_projection(projection) || !projection.cells || projection.cells->size()!=get_size()) return false;
+    if (projection.handles.size()!=storage_selected_sequences.size()) return false;
+    for (const auto & handle : projection.handles)
+        if (std::find(storage_selected_sequences.begin(),storage_selected_sequences.end(),llama_seq_id(handle.slot))==
+                storage_selected_sequences.end()) return false;
+    for (const auto & cells : v_cells) if (cells.get_used()) return false;
+    try {
+        const auto ids=get_layer_ids();const auto first=ids.front();
+        const ggml_kv_stream_shape shape{type_k(),type_v(),hparams.n_embd_head_k(first),hparams.n_embd_head_v(first),
+            hparams.n_head_kv(first),256,128};
+        if (!candidate->matches(shape,hparams.n_head(first),uint32_t(ids.size()),get_size())) return false;
+        for (auto id : ids) if (hparams.n_embd_head_k(id)!=shape.head_dim_k || hparams.n_embd_head_v(id)!=shape.head_dim_v ||
+                hparams.n_head_kv(id)!=shape.heads || hparams.n_head(id)!=hparams.n_head(first)) return false;
+        const layer_filter_cb filter=[&](int32_t il) {return std::find(ids.begin(),ids.end(),uint32_t(il))!=ids.end();};
+        llama_memory_params params{};
+        params.type_k=type_k();params.type_v=type_v();params.defer_full_cache=true;params.kv_stream_group=candidate.get();
+        for (const auto & handle : projection.handles) params.kv_stream_selected_sequences.push_back(llama_seq_id(handle.slot));
+        llama_kv_cache next(model,ctxs_bufs.no_alloc,hparams,params.type_k,params.type_v,false,true,true,get_size(),n_seq_max,
+            0,LLAMA_SWA_TYPE_NONE,nullptr,filter,nullptr,nullptr,"",&params);
+        if (next.get_layer_ids()!=ids || next.ctxs_bufs.bufs.size()!=1 || next.full_pending) return false;
+        next.v_cells[0]=*projection.cells;
+        next.v_heads[0]=projection.head;
+        retired_storage_metadata.swap(ctxs_bufs.bufs);
+        ctxs_bufs.bufs.swap(next.ctxs_bufs.bufs);layers.swap(next.layers);map_layer_ids.swap(next.map_layer_ids);
+        attn_rot_bufs.bufs.swap(next.attn_rot_bufs.bufs);
+        v_cells.swap(next.v_cells);v_heads.swap(next.v_heads);storage_selected_sequences.swap(next.storage_selected_sequences);
+        group_stream=std::move(candidate);full_pending=false;return true;
+    } catch (...) {return false;}
+}
+
+bool llama_kv_cache::release_bounded_storage() {
+    if (!n_swa || (!n_seq_max || n_seq_max>LLAMA_MAX_SEQ) || n_stream!=1 || other || kv_stream || attached_mtp_cache ||
+            layers.empty() || ctxs_bufs.bufs.size()!=1) return false;
+    if (bounded_pending) return !bounded_lease;
+    if (!bounded_lease) return false;
+    try {
+        const auto ids=get_layer_ids();
+        const layer_filter_cb filter=[&](int32_t il) { return std::find(ids.begin(),ids.end(),uint32_t(il))!=ids.end(); };
+        llama_memory_params params{};
+        params.type_k=type_k();params.type_v=type_v();params.defer_bounded_cache=true;
+        params.kv_stream_selected_sequences=storage_selected_sequences;
+        llama_kv_cache next(model,ctxs_bufs.no_alloc,hparams,params.type_k,params.type_v,v_trans,true,true,get_size(),n_seq_max,
+            n_swa,swa_type,nullptr,filter,nullptr,nullptr,"",&params);
+        if (next.get_layer_ids()!=ids || next.ctxs_bufs.bufs.size()!=1 || !next.bounded_pending || next.bounded_lease) return false;
+        retired_storage_metadata.clear();
+        ctxs_bufs.bufs.swap(next.ctxs_bufs.bufs);
+        attn_rot_bufs.bufs.swap(next.attn_rot_bufs.bufs);
+        layers.swap(next.layers);
+        map_layer_ids.swap(next.map_layer_ids);
+        bounded_lease.swap(next.bounded_lease);
+        std::swap(bounded_pending,next.bounded_pending);
+        if (!parked_bounded) for (uint32_t stream=0;stream<n_stream;++stream) {
+            v_cells[stream].reset();v_heads[stream]=0;
+        }
+        return true;
+    } catch (...) { return false; }
+}
+
+bool llama_kv_cache::park_bounded_storage() {
+    if (parked_bounded) return bounded_pending || release_bounded_storage();
+    if (bounded_pending || !bounded_lease || !n_swa || (!n_seq_max || n_seq_max>LLAMA_MAX_SEQ) || n_stream!=1 || other ||
+            kv_stream || attached_mtp_cache || layers.empty() || ctxs_bufs.bufs.size()!=1) return false;
+    try {
+        auto next=std::make_unique<bounded_parking_state>();
+        for (const auto & layer : layers) for (auto * tensor : {layer.k,layer.v}) {
+            if (!tensor || !tensor->data || !ggml_is_contiguous(tensor)) return false;
+            next->rows.emplace_back(ggml_nbytes(tensor));
+            ggml_backend_tensor_get(tensor,next->rows.back().data(),0,next->rows.back().size());
+        }
+        parked_bounded=std::move(next);
+        if (release_bounded_storage()) return true;
+        parked_bounded.reset();
+    } catch (...) {}
+    return false;
+}
+
+bool llama_kv_cache::restore_bounded_storage(ggml_backend_memory_lease_t lease) {
+    if (!parked_bounded || !bounded_pending || !lease) return false;
+    parked_bounded->restoring=true;
+    if (!bind_bounded_storage(lease)) { parked_bounded->restoring=false;return false; }
+    try {
+        size_t index=0;
+        for (const auto & layer : layers) for (auto * tensor : {layer.k,layer.v}) {
+            const auto & row=parked_bounded->rows.at(index++);
+            if (row.size()!=ggml_nbytes(tensor)) throw std::runtime_error("parked bounded row geometry changed");
+            ggml_backend_tensor_set(tensor,row.data(),0,row.size());
+        }
+        if (index!=parked_bounded->rows.size()) throw std::runtime_error("parked bounded layer count changed");
+        parked_bounded.reset();
+        return true;
+    } catch (...) {
+        parked_bounded->restoring=false;
+        release_bounded_storage();
+        return false;
+    }
+}
+
+std::unique_ptr<llama_memory_bounded_kv> llama_kv_cache::retain_bounded_storage(uint64_t identity,uint64_t generation,
+        uint32_t history_rows,uint32_t headroom_rows,llama_memory_resource resource) const {
+    llama_memory_bounded_kv_layout layout;
+    if (!describe_bounded_storage(identity,generation,history_rows,headroom_rows,layout)) return nullptr;
+    if (bounded_lease) {
+        ggml_backend_memory_region region{};
+        if (!ggml_backend_memory_lease_get_region(bounded_lease.get(),&region) ||
+                (resource.id && resource.id != region.id)) return nullptr;
+        auto owner=std::make_unique<llama_memory_bounded_kv>(std::move(layout),resource);
+        if (!owner->bind(bounded_lease.get())) return nullptr;
+        return owner;
+    }
+    if (resource.id && (!resource.domain || resource.content != llama_memory_content::preserve)) return nullptr;
+    using arena_ptr=std::unique_ptr<ggml_backend_memory_arena,decltype(&ggml_backend_memory_arena_free)>;
+    using lease_ptr=std::unique_ptr<ggml_backend_memory_lease,decltype(&ggml_backend_memory_lease_free)>;
+    arena_ptr arena(ggml_backend_memory_arena_new_from_buffer(ctxs_bufs.bufs.front().second.get()),ggml_backend_memory_arena_free);
+    if (!arena || !ggml_backend_memory_arena_begin(arena.get(),0) ||
+            !ggml_backend_memory_arena_reserve_at(arena.get(),resource.id ? resource.id : identity,0,layout.allocation.bytes,
+                layout.allocation.alignment,GGML_BACKEND_MEMORY_REGION_PERSISTENT,nullptr) ||
+            !ggml_backend_memory_arena_commit(arena.get())) return nullptr;
+    lease_ptr lease(ggml_backend_memory_arena_acquire(arena.get(),resource.id ? resource.id : identity),ggml_backend_memory_lease_free);
+    auto owner=std::make_unique<llama_memory_bounded_kv>(std::move(layout),resource);
+    if (!owner->bind(lease.get())) return nullptr;
+    return owner;
 }
 
 // orthonormal Walsh-Hadamard rotation matrix
@@ -79,8 +438,56 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
-               const char * name_tag,
-                     bool   is_indexer) :
+             const char *   name_tag,
+                    bool   is_indexer) :
+    llama_kv_cache(model, no_alloc, hparams, type_k, type_v, v_trans, offload, unified, kv_size, n_seq_max,
+            n_swa, swa_type, mem_other, filter, reuse, share, name_tag, nullptr, is_indexer) {
+}
+
+llama_kv_cache::llama_kv_cache(
+        const llama_model & model,
+        const llama_hparams & hparams,
+                ggml_type   type_k,
+                ggml_type   type_v,
+                     bool   v_trans,
+                     bool   offload,
+                     bool   unified,
+                 uint32_t   kv_size,
+                 uint32_t   n_seq_max,
+                 uint32_t   n_pad,
+                 uint32_t   n_swa,
+           llama_swa_type   swa_type,
+           llama_memory_t   mem_other,
+    const layer_filter_cb & filter,
+    const  layer_reuse_cb & reuse,
+    const  layer_share_cb & share,
+             const char *   name_tag,
+    const llama_memory_params * stream) :
+    llama_kv_cache(model, false, hparams, type_k, type_v, v_trans, offload, unified, kv_size, n_seq_max,
+            n_swa, swa_type, mem_other, filter, reuse, share, name_tag, stream, false) {
+    GGML_UNUSED(n_pad);
+}
+
+llama_kv_cache::llama_kv_cache(
+        const llama_model & model,
+                     bool   no_alloc,
+      const llama_hparams & hparams,
+                ggml_type   type_k,
+                ggml_type   type_v,
+                     bool   v_trans,
+                     bool   offload,
+                     bool   unified,
+                 uint32_t   kv_size,
+                 uint32_t   n_seq_max,
+                 uint32_t   n_swa,
+           llama_swa_type   swa_type,
+           llama_memory_t   mem_other,
+    const layer_filter_cb & filter,
+    const  layer_reuse_cb & reuse,
+    const  layer_share_cb & share,
+             const char *   name_tag,
+    const llama_memory_params * stream,
+                    bool   is_indexer) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -99,6 +506,55 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    auto * grouped=stream ? stream->kv_stream_group : nullptr;
+    const bool measure_only=stream && stream->measure_only;
+    full_pending=stream && stream->defer_full_cache && !n_swa && !grouped;
+    if (grouped && (n_swa || n_stream!=1 || other || share || mtp_proxy || v_trans || measure_only ||
+            !stream->defer_full_cache || !offload || no_alloc))
+        throw std::runtime_error("group full cache requires deferred unshared native target storage");
+    if ((n_swa || full_pending || grouped) && stream && !stream->kv_stream_selected_sequences.empty()) {
+        if (!llama_memory_selected_sequences_valid(*stream,n_seq_max) ||
+                (n_swa && !measure_only && !stream->defer_bounded_cache && !stream->bounded_cache_lease))
+            throw std::runtime_error("invalid selected bounded-cache sequence set");
+        storage_selected_sequences=stream->kv_stream_selected_sequences;
+    }
+    const uint32_t requested_kv_size = kv_size;
+    auto * mtp_host = stream ? stream->mtp_host_cache : nullptr;
+    if (stream && (stream->bounded_cache_lease || stream->defer_bounded_cache)) {
+        if (!n_swa || !n_seq_max || n_seq_max>LLAMA_MAX_SEQ || n_stream != 1 || other || share || !offload || no_alloc || mtp_host) {
+            throw std::runtime_error("bounded cache lease requires an allocated unified SWA group");
+        }
+        if (stream->bounded_cache_lease && stream->defer_bounded_cache)
+            throw std::runtime_error("bounded cache storage cannot be both deferred and bound");
+        if (reuse) for (uint32_t il=0;il<hparams.n_layer_all;++il) {
+            if ((!filter || filter(int32_t(il))) && reuse(int32_t(il)) >= 0)
+                throw std::runtime_error("bounded cache lease cannot alias selected layers");
+        }
+        bounded_lease.reset(ggml_backend_memory_lease_retain(stream->bounded_cache_lease));
+        bounded_pending=stream->defer_bounded_cache;
+    }
+    if (measure_only && n_swa && !bounded_lease) bounded_pending=true;
+    if (stream && !measure_only && !full_pending && !grouped && !mtp_host && !bounded_lease && !bounded_pending) {
+        if (model.arch == LLM_ARCH_GEMMA4 && stream->kv_stream_auxiliary_layers)
+            throw std::runtime_error("Gemma shared-KV drafting does not allocate auxiliary KV histories");
+        if ((model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_GEMMA4) || no_alloc || v_trans ||
+                !offload || n_seq_max != 1 || n_swa || other || share || !stream->kv_stream_backend ||
+                kv_size > UINT32_MAX-255) {
+            throw std::runtime_error("KV streaming requires an allocated serial CUDA target with supported architecture, Flash Attention and unshared full-attention storage");
+        }
+        if (reuse) for (uint32_t il=0;il<hparams.n_layer_all;++il) {
+            if ((!filter || filter(int32_t(il))) && reuse(int32_t(il)) >= 0)
+                throw std::runtime_error("KV streaming cannot alias selected layers");
+        }
+        kv_size = GGML_PAD(kv_size,256);
+    }
+    if (mtp_host && (model.arch != LLM_ARCH_QWEN35 || no_alloc || v_trans || !offload ||
+            n_seq_max != 1 || n_stream != 1 || other || reuse || share ||
+            mtp_host->host()->config().layers != 1 || mtp_host->host()->config().context_tokens != kv_size ||
+            mtp_host->host()->config().shape.type_k != type_k ||
+            mtp_host->host()->config().shape.type_v != type_v)) {
+        throw std::runtime_error("invalid attached MTP host KV cache");
+    }
     const uint32_t n_layer = hparams.n_layer_all;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
@@ -139,9 +595,16 @@ llama_kv_cache::llama_kv_cache(
         v_heads[s] = 0;
     }
 
-    v_cells.resize(n_stream);
-    for (uint32_t s = 0; s < n_stream; ++s) {
-        v_cells[s].resize(kv_size);
+    // Shared views must not resize or reset the source-owned history.
+    if (other) {
+        if (v_cells.size()!=n_stream || std::any_of(v_cells.begin(),v_cells.end(),
+                [&](const llama_kv_cells & cells) {return cells.size()!=kv_size;}))
+            throw std::runtime_error("shared KV source cell geometry does not match the reader");
+    } else {
+        v_cells.resize(n_stream);
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            v_cells[s].resize(kv_size);
+        }
     }
 
     // by default, all sequence ids are mapped to the 0th stream
@@ -162,6 +625,57 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    if (stream && !measure_only && !full_pending && !grouped && !mtp_host && !bounded_lease && !bounded_pending) {
+        auto * dev = ggml_backend_get_device(stream->kv_stream_backend);
+        std::vector<uint32_t> ids;
+        for (uint32_t il = 0; il < n_layer; ++il) if (hparams.has_kv(il) && (!filter || filter(il))) ids.push_back(il);
+        if (ids.empty()) throw std::runtime_error("KV streaming found no attention layers");
+        const auto first = ids.front();
+        const auto dk=hparams.n_embd_head_k(first), dv=hparams.n_embd_head_v(first);
+        for (auto il : ids) if (model.dev_layer(il) != dev || hparams.n_embd_head_k(il) != dk || hparams.n_embd_head_v(il) != dv ||
+                hparams.n_head_kv(il) != hparams.n_head_kv(first) || hparams.n_head(il) != hparams.n_head(first)) {
+            throw std::runtime_error("KV streaming requires uniform attention geometry on one CUDA device");
+        }
+        auto * reg = ggml_backend_dev_backend_reg(dev);
+        auto get = reinterpret_cast<ggml_kv_stream_partial_ops_get>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_kv_stream_partial_ops"));
+        if (!get || !get() || get()->version < 3) throw std::runtime_error("missing CUDA KV streaming capabilities");
+        llama_kv_stream_model_config config;
+        config.backend = stream->kv_stream_backend;
+        config.pool_bytes = stream->kv_stream_pool_bytes;
+        config.shared_device_memory_bytes = stream->shared_device_memory_bytes;
+        config.auxiliary_cache_layers = stream->kv_stream_auxiliary_layers;
+        config.max_batch_rows = stream->kv_stream_max_rows; config.query_heads = hparams.n_head(first);
+        config.max_decode_rows = stream->kv_stream_max_decode_rows;
+        config.measure = true;
+        config.host = {0,{type_k,type_v,dk,dv,hparams.n_head_kv(first),256,128},
+            get()->capabilities(config.backend,type_k,type_v),requested_kv_size,uint32_t(ids.size())};
+        if (!config.pool_bytes) {
+            llama_kv_stream_policy_config bootstrap;
+            bootstrap.shape = config.host.shape;
+            bootstrap.capabilities = config.host.capabilities;
+            bootstrap.layers = config.host.layers + config.auxiliary_cache_layers;
+            if (llama_kv_stream_policy_minimum_pool_bytes(
+                    bootstrap,config.pool_bytes).status !=
+                    llama_kv_stream_policy_status::success) {
+                throw std::runtime_error("failed to derive minimum KV streaming pool");
+            }
+        }
+        uint32_t unavailable_queries = 0;
+        kv_stream = llama_kv_stream_model::create(config,&unavailable_queries);
+        if (!kv_stream && unavailable_queries) {
+            throw std::runtime_error("KV streaming native attention is unavailable for K="+std::string(ggml_type_name(type_k))+
+                ", V="+ggml_type_name(type_v)+", query width="+std::to_string(unavailable_queries)+
+                "; check native cache types, backend/device geometry and compiled flash-attention pairs "
+                "(CUDA: GGML_CUDA_FA_ALL_QUANTS or selective GGML_CUDA_FA_QUANTS)");
+        }
+        if (!kv_stream) throw std::runtime_error("failed to allocate or bind the CUDA KV streaming grants");
+        const auto auxiliary = kv_stream->auxiliary_cache();
+        const size_t host_bytes = kv_stream->host()->bytes() + (auxiliary ? auxiliary->host()->bytes() : 0);
+        LLAMA_LOG_INFO("%s: KV stream bootstrap pool %.2f MiB, shared budget %.2f MiB, temporary device grants %.2f MiB, authoritative host %.2f MiB\n",__func__,
+            config.pool_bytes/1048576.0,config.shared_device_memory_bytes/1048576.0,
+            kv_stream->granted_bytes()/1048576.0,host_bytes/1048576.0);
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -177,7 +691,16 @@ llama_kv_cache::llama_kv_cache(
             const int32_t il_share = share(il);
 
             if (il_share >= 0) {
-                const auto & layer_share = other->layers[other->map_layer_ids[il_share]];
+                const auto source=other->map_layer_ids.find(il_share);
+                if (source == other->map_layer_ids.end()) throw std::runtime_error("shared KV source layer is unavailable");
+                const auto & layer_share = other->layers[source->second];
+                if (!layer_share.k || layer_share.k->type != type_k ||
+                        (layer_share.v && layer_share.v->type != type_v) ||
+                        (other->kv_stream && (!layer_share.v || v_trans ||
+                            layer_share.k->ne[0] != hparams.n_embd_k_gqa(il) ||
+                            layer_share.v->ne[0] != hparams.n_embd_v_gqa(il)))) {
+                    throw std::runtime_error("shared KV source has incompatible cache geometry or format");
+                }
 
                 LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
                         layer_share.k->data, layer_share.v->data);
@@ -219,6 +742,19 @@ llama_kv_cache::llama_kv_cache(
 
             dev_name = ggml_backend_dev_name(dev);
         }
+        if (kv_stream) buft = ggml_backend_buffer_get_type(kv_stream->buffer());
+        if (grouped) buft = ggml_backend_buffer_get_type(grouped->buffer());
+        if (bounded_pending || full_pending || (measure_only && offload &&
+                ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_GPU)) {
+            buft=llama_kv_stream_device_buffer_type(model.dev_layer(il));
+            if (!buft) throw std::runtime_error("deferred bounded cache requires device-local buffer views");
+        }
+        if (bounded_lease) buft=ggml_backend_buffer_get_type(ggml_backend_memory_lease_buffer(bounded_lease.get()));
+        if (mtp_host) {
+            if (il != hparams.n_layer() || !layers.empty()) throw std::runtime_error("invalid attached MTP layer");
+            buft = ggml_backend_buffer_get_type(mtp_host->host()->buffer());
+            dev_name = ggml_backend_buffer_name(mtp_host->host()->buffer());
+        }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
@@ -232,6 +768,17 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        if (kv_stream || mtp_host || grouped) {
+            llama_kv_stream_host_layer planes;
+            auto * buffer=grouped ? grouped->buffer() : mtp_host ? mtp_host->host()->buffer() : kv_stream->buffer();
+            const bool located=grouped ? grouped->layer(uint32_t(layers.size()),planes) :
+                (mtp_host ? mtp_host->host().get() : kv_stream->host().get())->layer(uint32_t(layers.size()),planes);
+            if (!located ||
+                    ggml_backend_tensor_alloc(buffer,k,planes.k) != GGML_STATUS_SUCCESS ||
+                    ggml_backend_tensor_alloc(buffer,v,planes.v) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("failed to bind authoritative host KV tensors");
+            }
+        }
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -246,7 +793,10 @@ llama_kv_cache::llama_kv_cache(
 
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        layers.push_back({ il, k, v,
+            il < model.layers.size() ? model.layers[il].k_cache_s : nullptr,
+            il < model.layers.size() ? model.layers[il].v_cache_s : nullptr,
+            k_stream, v_stream, });
     }
 
     if (reuse) {
@@ -275,9 +825,41 @@ llama_kv_cache::llama_kv_cache(
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
-        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+        ggml_backend_buffer_ptr buf;
+        if (kv_stream || mtp_host || grouped) {
+            buf.reset(ggml_backend_buffer_retain(grouped ? grouped->buffer() : mtp_host ? mtp_host->host()->buffer() : kv_stream->buffer()));
+            for (auto * tensor = ggml_get_first_tensor(ctx.get()); tensor; tensor = ggml_get_next_tensor(ctx.get(),tensor)) {
+                if (tensor->view_src && ggml_backend_view_init(tensor) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("failed to bind host KV views");
+                }
+            }
+        } else if (bounded_lease) {
+            buf.reset(ggml_backend_buffer_retain(ggml_backend_memory_lease_buffer(bounded_lease.get())));
+            ggml_tallocr allocator{};
+            if (ctx_map.size() != 1 || !ggml_tallocr_new_range(&allocator,buf.get(),0,ggml_backend_buffer_get_size(buf.get()))) {
+                throw std::runtime_error("invalid bounded SWA allocation range");
+            }
+            for (auto * tensor=ggml_get_first_tensor(ctx.get());tensor;tensor=ggml_get_next_tensor(ctx.get(),tensor)) {
+                const auto status=tensor->view_src ? ggml_backend_view_init(tensor) : ggml_tallocr_alloc(&allocator,tensor);
+                if (status != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("bounded SWA cache exceeds its measured grant");
+                }
+            }
+        } else if (no_alloc || measure_only || bounded_pending || full_pending || ctxs_bufs.no_alloc) {
+            buf = llama_memory_bufs::alloc_buf(ctx.get(), buft, true, "kv cache");
+        } else {
+            buf = llama_memory_bufs::alloc_buf(ctx.get(), buft, false, "kv cache");
+        }
+        if (!buf) {
+            throw std::runtime_error("failed to allocate buffer for kv cache");
+        }
 
-        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+        if (grouped) LLAMA_LOG_INFO("%s: virtual group KV view = %8.2f MiB (no payload allocation)\n",
+            __func__,ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0);
+        else LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0);
+
+        if (!kv_stream && !mtp_host && !grouped && !bounded_pending && !full_pending && !measure_only) ggml_backend_buffer_clear(buf.get(), 0);
+        ctxs_bufs.bufs.emplace_back(std::move(ctx), std::move(buf));
     }
 
     {
@@ -421,20 +1003,112 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+llama_kv_cache::~llama_kv_cache() = default;
 void llama_kv_cache::clear(bool data) {
+    if (shared_read_metadata) return;
+    if (mtp_proxy && !mtp_proxy->remove_suffix(0, std::numeric_limits<size_t>::max()))
+        throw std::runtime_error("failed to reset attached MTP host cache");
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
     }
 
-    if (data) {
-        for (auto & [_, buf] : ctxs_bufs) {
+    if (kv_stream) {
+        if (!kv_stream->reset(data)) throw std::runtime_error("failed to reset KV streaming session");
+        return;
+    }
+    if (data && !bounded_pending) {
+        for (auto & [_, buf] : ctxs_bufs.bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
+    if (data && parked_bounded) for (auto & row : parked_bounded->rows) std::fill(row.begin(),row.end(),0);
+}
+
+bool llama_kv_cache::kv_stream_can_remove(llama_seq_id seq_id,llama_pos p0,llama_pos p1,size_t * retained) const {
+    if (group_stream) {
+        if (seq_id<-1) return false;
+        bool matched=false;size_t keep=0;
+        for (auto id : storage_selected_sequences) if (seq_id<0 || seq_id==id) {
+            if (!group_stream->suffix(id,p0,p1,keep)) return false;
+            matched=true;
+        }
+        if (matched && retained) *retained=keep;
+        return matched;
+    }
+    if (!kv_stream) return true;
+    if (seq_id != 0 && seq_id != -1) return false;
+    size_t keep;
+    if (!llama_kv_stream_suffix(v_cells[0], kv_stream->tokens(), p0, p1, keep)) return false;
+    if (retained) *retained = keep;
+    return true;
+}
+
+bool llama_kv_cache::bounded_prefix_available(const llama_kv_cells & full,size_t retained,llama_seq_id sequence) const noexcept {
+    if (!retained) return true;
+    if (!selected_sequence_valid(sequence) || bounded_pending || !n_swa || n_swa > INT32_MAX || n_stream != 1 || !n_seq_max || n_seq_max>LLAMA_MAX_SEQ ||
+            (swa_type != LLAMA_SWA_TYPE_STANDARD && swa_type != LLAMA_SWA_TYPE_CHUNKED && swa_type != LLAMA_SWA_TYPE_SYMMETRIC) ||
+            retained > full.size() || full.is_empty(uint32_t(retained-1))) return false;
+    auto query=full.pos_get(uint32_t(retained-1));
+    // Single-position appends query the next token. A native checkpoint need not retain the previous query's oldest row.
+    if (hparams.n_pos_per_embd() == 1) {
+        if (query == INT32_MAX) return false;
+        ++query;
+    }
+    size_t first=0, end=retained;
+    while (first < end) {
+        const auto middle=first+(end-first)/2;
+        if (full.is_empty(uint32_t(middle))) return false;
+        if (llama_hparams::is_masked_swa(n_swa,swa_type,full.pos_get(uint32_t(middle)),query)) first=middle+1;
+        else end=middle;
+    }
+    return llama_kv_stream_bounded_contains(full,first,retained,v_cells[0],has_cell_ext(),sequence);
+}
+
+bool llama_kv_cache::kv_stream_bounded_suffix_available(const llama_kv_cache & bounded,
+        llama_seq_id sequence,llama_pos begin,llama_pos end) const {
+    if (group_stream) {
+        for (auto id : storage_selected_sequences) if (sequence<0 || sequence==id) {
+            size_t keep=0;const llama_kv_cells * cells=nullptr;
+            if (!group_stream->suffix(id,begin,end,keep,&cells) || !cells ||
+                    (keep && keep<cells->get_used() && !bounded.bounded_prefix_available(*cells,keep,id))) return false;
+        }
+    } else if (kv_stream) {
+        size_t keep=0;
+        if (!kv_stream_can_remove(sequence,begin,end,&keep) ||
+                (keep && keep<kv_stream->tokens() && !bounded.bounded_prefix_available(v_cells[0],keep))) return false;
+    }
+    return true;
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (seq_id>=0 && !selected_sequence_valid(seq_id)) return false;
+    if (!kv_stream_can_remove(seq_id,p0,p1)) return false;
+    if (group_stream) {
+        auto & cells=v_cells[0];uint32_t first=cells.size();
+        const auto begin=std::max(llama_pos(0),p0),end=p1<0 ? INT32_MAX : p1;
+        for (uint32_t row=0;row<cells.used_max_p1();++row)
+            if (!cells.is_empty(row) && (seq_id<0 || cells.seq_has(row,seq_id)) && cells.pos_in(row,begin,end)) {first=row;break;}
+        if (!group_stream->remove_suffix(seq_id,p0,p1,cells)) return false;
+        if (first<cells.size() && first<v_heads[0]) v_heads[0]=first;
+        return true;
+    }
+    if (kv_stream) {
+        if (p1 >= 0 && p1 <= std::max(llama_pos(0), p0)) return true;
+        size_t keep;
+        if (!kv_stream_can_remove(seq_id,p0,p1,&keep)) return false;
+        auto & cells = v_cells[0];
+        const bool full = p0 <= 0 && (p1 < 0 || p1 > cells.seq_pos_max(0));
+        if (keep == kv_stream->tokens() && !full) return true;
+        if (!(keep ? kv_stream->truncate(keep) : kv_stream->reset(false))) return false;
+        if (!keep) cells.reset();
+        else {
+            const uint32_t end = cells.used_max_p1();
+            for (uint32_t i = uint32_t(keep); i < end; ++i) if (!cells.is_empty(i)) cells.rm(i);
+        }
+        v_heads[0] = uint32_t(keep);
+        return true;
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
@@ -449,6 +1123,12 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
     if (p1 < 0) {
         p1 = std::numeric_limits<llama_pos>::max();
+    }
+    if (mtp_proxy && p1 > p0) {
+        if (seq_id != 0 && seq_id != -1) return false;
+        size_t retained;
+        if (!llama_kv_stream_suffix(v_cells[0],attached_mtp_cache->tokens(),p0,p1,retained) ||
+                !mtp_proxy->remove_suffix(retained,std::numeric_limits<size_t>::max())) return false;
     }
 
     if (seq_id >= 0) {
@@ -492,6 +1172,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    if (!selected_sequence_valid(seq_id_src) || !selected_sequence_valid(seq_id_dst))
+        throw std::runtime_error("copy includes an unchosen bounded-cache sequence");
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -584,6 +1266,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+    if (!selected_sequence_valid(seq_id)) throw std::runtime_error("keep names an unchosen bounded-cache sequence");
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -726,7 +1409,19 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
-    auto ret = ctxs_bufs.memory_breakdown();
+    // The projection owns only virtual addresses; its canonical histories and parent grants have separate owners.
+    if (group_stream) return {};
+    std::map<ggml_backend_buffer_type_t, size_t> ret;
+    if (kv_stream) {
+        ret[kv_stream->host()->buffer_type()] = kv_stream->host()->committed_bytes();
+        if (const auto auxiliary = kv_stream->auxiliary_cache()) {
+            const auto auxiliary_host = auxiliary->host();
+            ret[auxiliary_host->buffer_type()] += auxiliary_host->committed_bytes();
+        }
+        ret[llama_kv_stream_device_buffer_type(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kv_stream->buffer())))] = kv_stream->granted_bytes();
+    } else {
+        ret = ctxs_bufs.memory_breakdown();
+    }
 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
@@ -776,14 +1471,30 @@ llama_memory_context_ptr llama_kv_cache::init_full() {
 
 llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool optimize) {
     GGML_UNUSED(optimize);
+    if (bounded_storage_pending()) return std::make_unique<llama_kv_cache_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 
     bool do_shift = get_has_shift();
 
     return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
 }
 
+bool llama_kv_cache::selected_sequence_valid(llama_seq_id sequence) const noexcept {
+    return storage_selected_sequences.empty() ||
+        std::find(storage_selected_sequences.begin(),storage_selected_sequences.end(),sequence)!=storage_selected_sequences.end();
+}
+
+bool llama_kv_cache::selected_batch_valid(const llama_ubatch & batch) const noexcept {
+    if (storage_selected_sequences.empty()) return true;
+    if (!batch.n_tokens || !batch.n_seq_id || !batch.seq_id) return false;
+    for (uint32_t row=0;row<batch.n_tokens;++row)
+        if (batch.n_seq_id[row]!=1 || !batch.seq_id[row] || !selected_sequence_valid(batch.seq_id[row][0])) return false;
+    return true;
+}
+
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+    if (full_pending) return {};
     llama_kv_cache::slot_info_vec_t res;
+    if (bounded_storage_pending()) return res;
 
     struct state_t {
         slot_info sinfo; // slot info for the ubatch
@@ -933,6 +1644,8 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 }
 
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
+    if (full_pending) return {};
+    if (bounded_storage_pending() || !selected_batch_valid(ubatch)) return {};
 
     if (debug > 0) {
         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
@@ -1148,6 +1861,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 }
 
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    if (full_pending) throw std::runtime_error("group full cache is not bound");
+    if (!selected_batch_valid(ubatch)) throw std::runtime_error("batch includes an unchosen bounded-cache sequence");
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -1242,6 +1957,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    if (kv_stream || group_stream || full_pending) return false;
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -1251,6 +1967,53 @@ bool llama_kv_cache::get_can_shift() const {
     }
     return true;
 }
+
+bool llama_kv_cache::attach_mtp_auxiliary_cache(std::shared_ptr<llama_kv_stream_logical_cache> cache,
+        llama_kv_stream_model * target) {
+    if (!cache || !target || attached_mtp_cache || kv_stream || layers.size() != 1 ||
+            hparams.n_layer_nextn != 1 || layers.front().il != hparams.n_layer() ||
+            cache->tokens() != 0 || cache->frontiers().device != 0) return false;
+    const auto & host = cache->host()->config();
+    const auto & shape = host.shape;
+    const uint32_t il = layers.front().il;
+    if (host.layers != 1 || host.context_tokens < get_size() ||
+            shape.type_k != type_k() || shape.type_v != type_v() ||
+            shape.head_dim_k != hparams.n_embd_head_k(il) ||
+            shape.head_dim_v != hparams.n_embd_head_v(il) ||
+            shape.heads != hparams.n_head_kv(il)) return false;
+    auto proxy = llama_kv_stream_mtp_proxy::create(model.dev_layer(il), cache, target);
+    if (!proxy) return false;
+    attached_mtp_cache = std::move(cache);
+    mtp_proxy = std::move(proxy);
+    return true;
+}
+
+bool llama_kv_cache::set_mtp_span_mode(bool enable, size_t first, uint32_t rows) {
+    if (!mtp_proxy) return !enable;
+    if (!enable) { mtp_proxy->disarm(); return true; }
+    return mtp_proxy->arm(first, rows);
+}
+
+bool llama_kv_cache::complete_mtp_publication() {
+    return mtp_proxy && mtp_proxy->complete_publication();
+}
+
+void llama_kv_cache::set_next_target(bool final_use) {
+    if (mtp_proxy) mtp_proxy->set_next_target(final_use);
+}
+
+bool llama_kv_cache::finish_serial_access() {
+    return !mtp_proxy || mtp_proxy->finish_access();
+}
+
+bool llama_kv_cache::retire_serial_access() {
+    return !mtp_proxy || mtp_proxy->retire_final_access();
+}
+
+size_t llama_kv_cache::mtp_span_attention_calls() const noexcept {
+    return mtp_proxy ? mtp_proxy->attention_calls() : 0;
+}
+
 
 uint32_t llama_kv_cache::get_size() const {
     const auto & cells = v_cells[seq_to_stream[0]];
@@ -1276,14 +2039,6 @@ bool llama_kv_cache::get_has_shift() const {
     return result;
 }
 
-ggml_type llama_kv_cache::type_k() const {
-    return layers[0].k->type;
-}
-
-ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
-}
-
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
     std::vector<uint32_t> res;
     res.reserve(layers.size());
@@ -1301,10 +2056,31 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
     return v_cells[seq_to_stream[seq_id]];
+}
+
+uint32_t llama_kv_cache::get_head(llama_seq_id seq_id) const {
+    return v_heads[get_stream(seq_id)];
+}
+
+void llama_kv_cache::prune_checkpoint_rows() {
+    if (other || !n_swa) return;
+    for (auto & cells:v_cells) {
+        const auto end=cells.used_max_p1();
+        for (uint32_t row=0;row<end;++row) if (!cells.is_empty(row))
+            for (llama_seq_id seq=0;seq<llama_seq_id(n_seq_max);++seq)
+                if (cells.seq_has(row,seq) && llama_hparams::is_masked_swa(n_swa,swa_type,cells.pos_get(row),cells.seq_pos_max(seq)))
+                    cells.seq_rm(row,seq);
+    }
 }
 
 uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
@@ -1425,7 +2201,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * k = layers[ikv].k;
+    auto * k = mtp_proxy ? mtp_proxy->key() : layers[ikv].k;
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
@@ -1445,7 +2221,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * v = layers[ikv].v;
+    auto * v = mtp_proxy ? mtp_proxy->value() : layers[ikv].v;
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
@@ -1495,11 +2271,12 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
 }
 
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
+    if (shared_read_metadata) throw std::runtime_error("cannot write a borrowed KV source");
     GGML_UNUSED(sinfo);
 
     const int32_t ikv = map_layer_ids.at(il);
 
-    ggml_tensor * k = layers[ikv].k;
+    ggml_tensor * k = mtp_proxy ? mtp_proxy->key() : layers[ikv].k;
 
     const int64_t n_embd_head = k_cur->ne[0];
     const int64_t n_head      = k_cur->ne[1];
@@ -1530,11 +2307,12 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 }
 
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
+    if (shared_read_metadata) throw std::runtime_error("cannot write a borrowed KV source");
     GGML_UNUSED(sinfo);
 
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * v = layers[ikv].v;
+    auto * v = mtp_proxy ? mtp_proxy->value() : layers[ikv].v;
 
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];
@@ -1919,6 +2697,13 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+bool llama_kv_cache::mask_is_causal(bool causal_attn) const {
+    if (causal_attn) return true;
+    if (hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) return swa_type == LLAMA_SWA_TYPE_NONE;
+    if (hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) return swa_type != LLAMA_SWA_TYPE_NONE;
+    return false;
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -1955,14 +2740,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         // n_tps == n_tokens_per_stream
         const int64_t n_tps = n_tokens/n_stream;
 
-        // see llama_non_causal_type
-        // only the SWA cache (or the SWA layers of a single cache) become non-causal
-        if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
-            causal_attn = swa_type == LLAMA_SWA_TYPE_NONE;
-        }
-        if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
-            causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
-        }
+        causal_attn = mask_is_causal(causal_attn);
 
         //const int64_t t_start = ggml_time_us();
 
@@ -2239,7 +3017,7 @@ void llama_kv_cache::get_cells_in_pos_range(
 size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
-    for (const auto & [_, buf] : ctxs_bufs) {
+    for (const auto & [_, buf] : ctxs_bufs.bufs) {
         size += ggml_backend_buffer_get_size(buf.get());
     }
 
@@ -2385,7 +3163,11 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     return gf;
 }
 
+static constexpr uint32_t kv_state_layout_v1 = 0x4b564c31;
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if (seq_id>=0 && !selected_sequence_valid(seq_id)) throw std::runtime_error("state export names an unchosen bounded-cache sequence");
+    if (bounded_storage_pending()) throw std::runtime_error("bounded storage is unbound");
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2395,6 +3177,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    io.write(&kv_state_layout_v1, sizeof(kv_state_layout_v1));
     io.write(&n_stream, sizeof(n_stream));
 
     if (io.layout_only()) {
@@ -2459,6 +3242,18 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             continue;
         }
 
+        uint32_t saved_head = v_heads[s];
+        if (seq_id >= 0 && saved_head == 0) {
+            for (const auto & range : cr.data) for (uint32_t row = range.first; row < range.second; ++row) {
+                if (cells.seq_has(row, seq_id)) saved_head = std::max(saved_head, row + 1);
+            }
+        }
+        const uint32_t capacity = cells.size();
+        io.write(&capacity, sizeof(capacity));
+        io.write(&saved_head, sizeof(saved_head));
+        for (const auto & range : cr.data) for (uint32_t row = range.first; row < range.second; ++row) {
+            io.write(&row, sizeof(row));
+        }
         state_write_meta(io, cr, seq_id);
         state_write_data(io, cr);
     }
@@ -2474,6 +3269,8 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
+    if (seq_id>=0 && !selected_sequence_valid(seq_id)) throw std::runtime_error("state import names an unchosen bounded-cache sequence");
+    if (bounded_storage_pending()) throw std::runtime_error("bounded storage is unbound");
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2496,6 +3293,8 @@ const slot_info_vec_t *   sinfos_in) {
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
+    const bool has_layout = n_stream_cur == kv_state_layout_v1;
+    if (has_layout) io.read(&n_stream_cur, sizeof(n_stream_cur));
     if (n_stream_cur != n_stream) {
         throw std::runtime_error("n_stream mismatch");
     }
@@ -2515,18 +3314,111 @@ const slot_info_vec_t *   sinfos_in) {
             if (sinfos_in && !(*sinfos_in)[s].empty()) {
                 throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
             }
+            if (kv_stream && !seq_rm(seq_id,-1,-1)) throw std::runtime_error("failed to clear streamed kv cache");
+            if (mtp_proxy && !mtp_proxy->remove_suffix(0, std::numeric_limits<size_t>::max()))
+                throw std::runtime_error("failed to clear attached MTP cache");
             continue;
         }
 
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
 
         slot_info sinfo;
+        slot_info saved_layout;
+        uint32_t saved_head = 0;
+        if (has_layout) {
+            uint32_t capacity;
+            io.read(&capacity, sizeof(capacity));
+            io.read(&saved_head, sizeof(saved_head));
+            if (!capacity || saved_head > capacity || cell_count > v_cells[strm].size()) {
+                throw std::runtime_error("invalid saved KV layout extent");
+            }
+            saved_layout.s0 = saved_layout.s1 = strm;
+            saved_layout.resize(1);
+            saved_layout.strm[0] = strm;
+            auto & rows = saved_layout.idxs[0];
+            rows.resize(cell_count);
+            io.read(rows.data(), rows.size()*sizeof(uint32_t));
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (rows[i] >= capacity || (i && rows[i] <= rows[i-1])) {
+                    throw std::runtime_error("invalid saved KV row order");
+                }
+            }
+        }
 
         bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr,
+            has_layout ? &saved_layout : nullptr, saved_head);
 
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
+            if (res && kv_stream) {
+                io.flush_tensor_reads();
+                const auto & cells = v_cells[strm];
+                res = strm == 0 && sinfo.is_contiguous() && sinfo.head() == 0 && cell_count <= kv_stream->host()->config().context_tokens;
+                res = res && llama_kv_stream_validate_cells(cells, cell_count, false);
+                res = res && kv_stream->restore(cell_count);
+                if (res) v_heads[strm] = cell_count;
+            }
+            if (res && mtp_proxy) {
+                io.flush_tensor_reads();
+                auto cache = attached_mtp_cache;
+                if (!cache || strm != 0 || layers.size() != 1 || v_trans)
+                    throw std::runtime_error("incompatible attached MTP checkpoint layout");
+                const auto & cells = v_cells[strm];
+                const auto & layout = cache->host()->layout();
+                auto * key = layers[0].k_stream[strm];
+                auto * value = layers[0].v_stream[strm];
+                res =
+                    sinfo.idxs.size() == 1 && sinfo.idxs[0].size() == cell_count &&
+                    cell_count <= cache->host()->config().context_tokens &&
+                    key && value && !v_trans &&
+                    key->nb[1] == layout.k_token_bytes &&
+                    value->nb[1] == layout.v_token_bytes;
+                for (uint32_t i = 0; res && i < cell_count; ++i)
+                    res = cells.pos_get(sinfo.idxs[0][i]) >= 0 &&
+                        (i == 0 || cells.pos_get(sinfo.idxs[0][i]) >= cells.pos_get(sinfo.idxs[0][i-1])) &&
+                        cells.seq_has(sinfo.idxs[0][i], 0);
+                if (res) res = mtp_proxy->remove_suffix(0, std::numeric_limits<size_t>::max());
+                const auto gather = [&](ggml_tensor * source, size_t stride,
+                        size_t first, size_t count, uint8_t * destination) {
+                    for (size_t i = 0; i < count;) {
+                        const size_t slot = sinfo.idxs[0][first + i];
+                        size_t run = 1;
+                        while (i + run < count &&
+                                sinfo.idxs[0][first + i + run] == slot + run) ++run;
+                        const size_t bytes = run*stride;
+                        if (bytes > ggml_nbytes(source) ||
+                                slot > (ggml_nbytes(source) - bytes)/stride) return false;
+                        ggml_backend_tensor_get(source, destination + i*stride,
+                            slot*stride, bytes);
+                        i += run;
+                    }
+                    return true;
+                };
+                for (size_t first = 0; res && first < cell_count;) {
+                    const size_t count = std::min<size_t>(256, cell_count - first);
+                    std::vector<uint8_t> keys(count*layout.k_token_bytes);
+                    std::vector<uint8_t> values(count*layout.v_token_bytes);
+                    res = gather(key, layout.k_token_bytes, first, count, keys.data()) &&
+                        gather(value, layout.v_token_bytes, first, count, values.data());
+                    if (!res) break;
+                    llama_kv_stream_write write;
+                    if (!cache->begin(count)) { res = false; break; }
+                    if (!cache->content()->prepare({
+                            {0, ggml_kv_stream_operand::k, first*layout.k_token_bytes,
+                                keys.data(), keys.size()},
+                            {0, ggml_kv_stream_operand::v, first*layout.v_token_bytes,
+                                values.data(), values.size()}}, write)) {
+                        cache->cancel();
+                        res = false;
+                        break;
+                    }
+                    res = cache->publish_host(write) && cache->finish();
+                    first += count;
+                }
+                if (res) LLAMA_LOG_INFO("%s: restored %u authoritative MTP KV tokens from stock checkpoint\n",
+                    __func__, cell_count);
+            }
         } catch (...) {
             res = false;
         }
@@ -2537,6 +3429,7 @@ const slot_info_vec_t *   sinfos_in) {
         }
 
         if (sinfos_out) {
+            sinfo.next_head = v_heads[strm];
             (*sinfos_out)[s] = sinfo;
         }
     }
@@ -2676,9 +3569,16 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
+bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in, const slot_info * saved_layout, uint32_t saved_head) {
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
+    if (kv_stream && cell_count > cells.size()) return false;
+    if (sinfo_in && sinfo_in->next_head != UINT32_MAX && sinfo_in->next_head > cells.size()) return false;
+    const auto layout_available = [&] {
+        return saved_layout && saved_head <= cells.size() &&
+            std::all_of(saved_layout->idxs[0].begin(), saved_layout->idxs[0].end(),
+                [&](uint32_t row) { return row < cells.size() && cells.is_empty(row); });
+    };
 
     if (dest_seq_id != -1) {
         // single sequence
@@ -2708,7 +3608,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             io.read(&pos,      sizeof(pos));
             io.read(&n_seq_id, sizeof(n_seq_id));
 
-            if (n_seq_id != 1) {
+            if (n_seq_id != 1 || (kv_stream && pos < 0)) {
                 LLAMA_LOG_ERROR("%s: invalid seq_id-agnostic kv cell\n", __func__);
                 return false;
             }
@@ -2764,6 +3664,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                     return false;
                 }
             }
+        } else if (layout_available()) {
+            sinfo = *saved_layout;
         } else {
             sinfo = find_slot(ubatch, false);
             if (sinfo.empty()) {
@@ -2776,6 +3678,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         //       only ext.tok and the M-RoPE 2D position round-trip through it
         //       see: https://github.com/ggml-org/llama.cpp/pull/16825#issuecomment-3460868350
         apply_ubatch(sinfo, ubatch);
+        if (saved_layout && saved_head <= cells.size() && sinfo.idxs == saved_layout->idxs) head = saved_head;
 
         // apply_ubatch() takes the 2D position from the ubatch, and that ubatch is built with this
         // cache's own n_pos_per_embd. a cache that does not use M-RoPE itself but mirrors one that
@@ -2803,26 +3706,31 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             return false;
         }
 
-        // the cells go in from 0, so a mirrored cache lands on the same ones as long as it restores the same count. the layout itself carries no more information here
         if (sinfo_in && (sinfo_in->empty() || sinfo_in->n_stream() != 1 || sinfo_in->idxs[0].size() != cell_count)) {
             LLAMA_LOG_ERROR("%s: mirrored slot layout holds %d cells, this cache restores %d\n", __func__,
                     sinfo_in->empty() ? 0 : (int) sinfo_in->idxs[0].size(), cell_count);
             return false;
         }
 
+        const auto * placement = sinfo_in ? sinfo_in : layout_available() ? saved_layout : nullptr;
+        if (placement) for (auto row : placement->idxs[0]) {
+            if (row >= cells.size() || !cells.is_empty(row)) return false;
+        }
         for (uint32_t i = 0; i < cell_count; ++i) {
+            const uint32_t row = placement ? placement->idxs[0][i] : i;
             llama_pos pos;
             uint32_t  n_seq_id;
 
             io.read(&pos,      sizeof(pos));
             io.read(&n_seq_id, sizeof(n_seq_id));
 
-            cells.pos_set(i, pos);
+            if (kv_stream && (pos < 0 || n_seq_id != 1)) return false;
+            cells.pos_set(row, pos);
 
             if (has_cell_ext()) {
                 llama_kv_cell_ext ext;
                 io.read(&ext, sizeof(ext));
-                cells.ext_set(i, ext);
+                cells.ext_set(row, ext);
             }
 
             for (uint32_t j = 0; j < n_seq_id; ++j) {
@@ -2834,23 +3742,24 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                     return false;
                 }
 
-                cells.seq_add(i, seq_id);
+                cells.seq_add(row, seq_id);
             }
         }
 
-        // Create contiguous slot_info for whole cache restore
+        // Return the actual destination rows to caches mirroring this one.
         sinfo.s0 = strm;
         sinfo.s1 = strm;
         sinfo.resize(1);
         sinfo.strm[0] = strm;
         sinfo.idxs[0].resize(cell_count);
         for (uint32_t i = 0; i < cell_count; ++i) {
-            sinfo.idxs[0][i] = i;
+            sinfo.idxs[0][i] = placement ? placement->idxs[0][i] : i;
         }
 
-        head = 0;
+        head = saved_layout && sinfo.idxs[0] == saved_layout->idxs[0] && saved_head <= cells.size() ? saved_head : 0;
     }
 
+    if (sinfo_in && sinfo_in->next_head != UINT32_MAX) head = sinfo_in->next_head;
     return true;
 }
 
@@ -3219,6 +4128,68 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+bool llama_kv_cache_context::selected_indices(std::vector<uint32_t> & output) const {
+    if (i_cur>=sinfos.size()) return false;
+    const auto & info=sinfos[i_cur];
+    if (info.empty() || info.s0!=0 || info.s1!=0 || info.strm.size()!=1 || info.strm[0]!=0 ||
+            info.idxs.size()!=1 || info.idxs[0].size()!=ubatches[i_cur].n_tokens) return false;
+    try {auto next=info.idxs[0];output=std::move(next);return true;} catch (const std::bad_alloc &) {return false;}
+}
+
+bool llama_kv_cache_context::kv_stream_begin(const llama_ubatch & ubatch, bool decode) const {
+    auto * stream = kv->get_kv_stream();
+    if (!stream || i_cur >= sinfos.size() || !ubatch.n_tokens || ubatch.n_seqs_unq != 1 ||
+            !ubatch.seq_id_unq || ubatch.seq_id_unq[0] != 0 || !ubatch.pos) {
+        LLAMA_LOG_WARN("%s: invalid batch: stream=%d slot=%zu/%zu tokens=%u seqs=%u embd=%d\n",
+            __func__, int(stream != nullptr), i_cur, sinfos.size(), ubatch.n_tokens,
+            ubatch.n_seqs_unq, int(ubatch.embd != nullptr));
+        return false;
+    }
+    const auto & info = sinfos[i_cur];
+    if (info.empty() || !info.is_contiguous() || info.s0 != 0 || info.s1 != 0 ||
+            info.strm.size() != 1 || info.strm[0] != 0 ||
+            info.head() != stream->tokens() || info.size() != ubatch.n_tokens) {
+        LLAMA_LOG_WARN("%s: slot mismatch: head=%zu expected=%zu size=%zu rows=%u contiguous=%d s=%u:%u streams=%zu\n",
+            __func__, info.empty() ? SIZE_MAX : size_t(info.head()), stream->tokens(),
+            info.size(), ubatch.n_tokens, int(info.is_contiguous()), info.s0, info.s1, info.strm.size());
+        return false;
+    }
+    const llama_batch batch{int32_t(ubatch.n_tokens),ubatch.token,ubatch.embd,ubatch.pos,
+        ubatch.n_seq_id,ubatch.seq_id,ubatch.output};
+    if (!llama_kv_stream_validate_append(batch, {stream->tokens(), size_t(kv->get_size()), kv->seq_pos_max(0),
+            ubatch.n_pos, decode, false})) return false;
+    const bool accepted = stream->begin(stream->tokens()+ubatch.n_tokens,ubatch.n_tokens,decode);
+    if (!accepted) LLAMA_LOG_WARN("%s: session begin rejected: tokens=%zu rows=%u decode=%d revision=%llu\n",
+        __func__, stream->tokens(), ubatch.n_tokens, int(decode), (unsigned long long) stream->binding_view().revision);
+    return accepted;
+}
+bool llama_kv_cache_context::mtp_span_append(const llama_ubatch & ubatch) const {
+    const auto cache = kv->mtp_auxiliary_cache();
+    if (!cache || i_cur >= sinfos.size() || !ubatch.n_tokens || ubatch.n_tokens > 4 ||
+            ubatch.n_seqs_unq != 1 || !ubatch.seq_id_unq || ubatch.seq_id_unq[0] != 0 ||
+            !ubatch.pos) return false;
+    const auto & info = sinfos[i_cur];
+    if (info.empty() || !info.is_contiguous() || info.s0 != 0 || info.s1 != 0 ||
+            info.strm.size() != 1 || info.strm[0] != 0 ||
+            info.head() != cache->tokens() || info.size() != ubatch.n_tokens) return false;
+    const llama_batch batch{int32_t(ubatch.n_tokens),ubatch.token,ubatch.token ? nullptr : ubatch.embd,
+        ubatch.pos,ubatch.n_seq_id,ubatch.seq_id,ubatch.output};
+    const auto previous = cache->tokens() ? kv->get_cells(0).pos_get(uint32_t(cache->tokens()-1)) : -1;
+    return llama_kv_stream_validate_append(batch,{cache->tokens(),kv->get_size(),previous,ubatch.n_pos,
+        ubatch.token != nullptr,false});
+}
+
+bool llama_kv_cache::supports_mask_bounds() const {
+    return !hparams.use_alibi && swa_type == LLAMA_SWA_TYPE_NONE;
+}
+
+bool llama_kv_cache_context::prepare_mask_bounds(const llama_ubatch & ubatch, bool causal) const {
+    mask_bounds.clear();
+    if (!kv->supports_mask_bounds() || n_kv <= 0) return false;
+    const auto & cells=kv->get_cells(0);
+    return llama_kv_stream_mask_bounds(cells,cells.get_used(),size_t(n_kv),ubatch,kv->mask_is_causal(causal),mask_bounds);
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }
@@ -3280,6 +4251,12 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 }
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    if (attn_mask.raw && attn_mask.raw->type == GGML_TYPE_I32) {
+        GGML_ASSERT(attn_mask.raw->ne[0] == 4 && attn_mask.raw->ne[1] == ubatch->n_tokens &&
+            mask_bounds.size() == size_t(ubatch->n_tokens)*4);
+        ggml_backend_tensor_set(attn_mask.raw,mask_bounds.data(),0,mask_bounds.size()*sizeof(int32_t));
+        return;
+    }
     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
 }
 

@@ -54,6 +54,7 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 #define cudaDeviceSynchronize musaDeviceSynchronize
 #define cudaDeviceGetAttribute musaDeviceGetAttribute
 #define cudaError_t musaError_t
+#define cudaErrorNotReady musaErrorNotReady
 #define cudaErrorMemoryAllocation musaErrorMemoryAllocation
 #define cudaErrorPeerAccessAlreadyEnabled musaErrorPeerAccessAlreadyEnabled
 #define cudaErrorPeerAccessNotEnabled musaErrorPeerAccessNotEnabled
@@ -97,6 +98,7 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 #define cudaStreamFireAndForget musaStreamFireAndForget
 #define cudaStreamNonBlocking musaStreamNonBlocking
 #define cudaStreamPerThread musaStreamPerThread
+#define cudaStreamQuery musaStreamQuery
 #define cudaStreamSynchronize musaStreamSynchronize
 #define cudaStreamWaitEvent musaStreamWaitEvent
 #define cudaStream_t musaStream_t

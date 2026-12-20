@@ -15,6 +15,41 @@ set(LLAMA_CORE_SOURCES
     llama-batch.cpp
     llama-chat.cpp
     llama-context.cpp
+    llama-context-workspace.cpp
+    llama-context-memory.cpp
+    llama-kv-stream-binding.cpp
+    llama-kv-stream-capture.cpp
+    llama-kv-stream-config.cpp
+    llama-kv-stream-content.cpp
+    llama-kv-stream-host.cpp
+    llama-kv-stream-layer-lease.cpp
+    llama-kv-stream-logical-cache.cpp
+    llama-kv-stream-model.cpp
+    llama-kv-stream-mtp-proxy.cpp
+    llama-kv-stream-aggregate.cpp
+    llama-kv-stream-policy.cpp
+    llama-kv-stream-positions.cpp
+    llama-kv-stream-publication.cpp
+    llama-kv-stream-resident.cpp
+    llama-kv-stream-selection.cpp
+    llama-kv-stream-session.cpp
+    llama-kv-stream-writer.cpp
+    llama-memory-budget.cpp
+    llama-memory-bounded-kv.cpp
+    llama-memory-completion.cpp
+    llama-memory-executor-cuda.cpp
+    llama-memory-executor.cpp
+    llama-memory-layout.cpp
+    llama-memory-phase-owner.cpp
+    llama-memory-phase.cpp
+    llama-memory-plan.cpp
+    llama-memory-recurrent-spill.cpp
+    llama-memory-recurrent-provider.cpp
+    llama-memory-recurrent-history.cpp
+    llama-memory-recurrent-compact.cpp
+    llama-memory-requirements.cpp
+    llama-memory-transition.cpp
+    llama-memory-workspace.cpp
     llama-cparams.cpp
     llama-grammar.cpp
     llama-graph.cpp

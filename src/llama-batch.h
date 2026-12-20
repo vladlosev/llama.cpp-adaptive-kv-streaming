@@ -78,6 +78,7 @@ struct llama_ubatch {
         std::vector<float>          embd_state;
         std::vector<int32_t>        embd_row;
         std::vector<int32_t>        embd_state_row; // the state is this row of ctx_state_src's h_nextn device buffer, empty if none
+        std::vector<float>          embd_h;
         std::vector<llama_pos>      pos;
         std::vector<int32_t>        n_seq_id;
         std::vector<llama_seq_id *> seq_id;      // these point into the seq_id_data below
@@ -95,6 +96,7 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+    const float * embd_h = nullptr;
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
@@ -195,15 +197,15 @@ struct llama_batch_ext {
 // a helper for sanitizing, fulfilling and splitting a batch
 class llama_batch_allocr {
 public:
-    llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed = false);
+    LLAMA_API llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed = false);
 
     // convert a llama_batch_ext to internal llama_batch and sanitize it
-    bool init(
+    LLAMA_API bool init(
             const llama_batch_ext & batch_inp,
             const llama_vocab & vocab,
-            bool output_all);
+            bool output_all, const float * embd_h = nullptr);
 
-    const llama_batch & get_batch() const;
+    LLAMA_API const llama_batch & get_batch() const;
 
     uint32_t get_n_tokens()  const;
     uint32_t get_n_outputs() const;
@@ -249,6 +251,7 @@ private:
     void ubatch_print(const llama_ubatch & ubatch, int debug);
 
     llama_batch batch;
+    const float * embd_h = nullptr;
 
     // only for debugging purposes
     const llama_vocab * vocab;
@@ -316,8 +319,8 @@ struct llama_batch_compat {
     llama_batch_ext * batch_ext;
 
     // n_embd_row is the embd row width of batch_inp, 0 = use the decoder width
-    llama_batch_compat(llama_context * ctx, const llama_batch & batch_inp, size_t n_embd_row = 0);
-    ~llama_batch_compat();
+    LLAMA_API llama_batch_compat(llama_context * ctx, const llama_batch & batch_inp, size_t n_embd_row = 0);
+    LLAMA_API ~llama_batch_compat();
 
     // fill an existing llama_batch_ext from a llama_batch (old API)
     // note: this is called directly by the tests, skipping llama_context creation

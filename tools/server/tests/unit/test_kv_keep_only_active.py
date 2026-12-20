@@ -1,31 +1,8 @@
-import os
-import tempfile
-import time
 import pytest
-from utils import *
+from utils import ServerPreset
 
 server = ServerPreset.tinyllama2()
 
-class LogReader:
-    def __init__(self, path):
-        self.path = path
-        self.pos = 0
-    def drain(self):
-        with open(self.path) as f:
-            f.seek(self.pos)
-            content = f.read()
-            self.pos = f.tell()
-        return content
-    def wait_for_tag(self, tag, timeout=10):
-        deadline = time.time() + timeout
-        content = ""
-        while True:
-            content += self.drain()
-            if tag in content:
-                return content
-            if time.time() >= deadline:
-                raise AssertionError(f"timed out waiting for {tag!r} in {self.path}")
-            time.sleep(0.01)
 
 @pytest.fixture(autouse=True)
 def create_server():
@@ -37,10 +14,14 @@ def create_server():
     server.server_slots = True
     server.cache_ram = 100
     server.kv_unified = True
-    server.debug = True
-    fd, server.log_path = tempfile.mkstemp(suffix='.log')
-    os.close(fd)
-    yield
+
+
+def slot_prompt_tokens(slot_id: int) -> int:
+    res = server.make_request("GET", "/slots")
+    assert res.status_code == 200
+    slot = next(slot for slot in res.body if slot["id"] == slot_id)
+    assert not slot["is_processing"]
+    return slot["n_prompt_tokens"]
 
 
 LONG_PROMPT = (
@@ -56,10 +37,6 @@ LONG_PROMPT = (
 def test_clear_and_restore():
     global server
     server.start()
-    log = LogReader(server.log_path)
-
-    # verify feature is enabled
-    log.wait_for_tag("__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__")
 
     res = server.make_request("POST", "/completion", data={
         "prompt": LONG_PROMPT,
@@ -69,11 +46,8 @@ def test_clear_and_restore():
     assert res.status_code == 200
     original_prompt_n = res.body["timings"]["prompt_n"]
 
-    # Slot 0 is the only slot with KV — should NOT be cleared
-    res = server.make_request("GET", "/slots")
-    assert res.status_code == 200
-    assert res.body[0].get("n_prompt_tokens", 0) > 0
-    assert res.body[1].get("n_prompt_tokens", 0) == 0
+    # Slot 0 is the only slot with KV and must keep its history.
+    assert slot_prompt_tokens(0) == res.body["tokens_cached"] > 0
 
     # Launching slot 1 clears idle slot 0
     res = server.make_request("POST", "/completion", data={
@@ -82,13 +56,10 @@ def test_clear_and_restore():
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    log.wait_for_tag("__TEST_TAG_CACHE_IDLE_SLOT__")
-    res = server.make_request("GET", "/slots")
-    assert res.status_code == 200
-    assert res.body[0].get("n_prompt_tokens", 0) == 0
-    assert res.body[1].get("n_prompt_tokens", 0) > 0
+    assert slot_prompt_tokens(0) == 0
+    assert slot_prompt_tokens(1) == res.body["tokens_cached"] > 0
 
-    # Re-send same prompt — should restore from cache-ram
+    # Re-send the same prompt to restore the cleared history from cache-ram.
     res = server.make_request("POST", "/completion", data={
         "prompt": LONG_PROMPT,
         "cache_prompt": True,
@@ -96,17 +67,16 @@ def test_clear_and_restore():
     assert res.status_code == 200
     assert res.body["timings"]["cache_n"] > 0
     assert res.body["timings"]["prompt_n"] < original_prompt_n
+    assert slot_prompt_tokens(res.body["id_slot"]) == res.body["tokens_cached"] > 0
 
-    # Follow-up — slot 0 kept its KV, no clearing needed
+    # The follow-up reuses the restored KV.
     res = server.make_request("POST", "/completion", data={
         "prompt": LONG_PROMPT + " The knight finally reached the castle gates.",
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    res = server.make_request("GET", "/slots")
-    assert res.status_code == 200
-    assert res.body[0].get("n_prompt_tokens", 0) > 0
-    assert res.body[1].get("n_prompt_tokens", 0) == 0
+    assert res.body["timings"]["cache_n"] > 0
+    assert slot_prompt_tokens(res.body["id_slot"]) == res.body["tokens_cached"] > 0
 
 
 @pytest.mark.parametrize("n_slots,n_ctx,cache_ram,n_tokens_a,n_tokens_b", [
@@ -158,22 +128,15 @@ def test_disabled_with_flag():
         "cache_prompt": True,
     })
     assert res.status_code == 200
+    slot_0_tokens = res.body["tokens_cached"]
+    assert slot_prompt_tokens(0) == slot_0_tokens > 0
 
-    # Request on different slot — should NOT trigger clearing
+    # A request on another slot must preserve both histories.
     res = server.make_request("POST", "/completion", data={
         "prompt": "The quick brown fox",
         "id_slot": 1,
         "cache_prompt": True,
     })
     assert res.status_code == 200
-
-    res = server.make_request("GET", "/slots")
-    assert res.status_code == 200
-    assert res.body[0].get("n_prompt_tokens", 0) > 0
-    assert res.body[1].get("n_prompt_tokens", 0) > 0
-
-    server.stop()
-    with open(server.log_path) as f:
-        log = f.read()
-    assert "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__" not in log
-    assert "__TEST_TAG_CACHE_IDLE_SLOT__" not in log
+    assert slot_prompt_tokens(0) == slot_0_tokens
+    assert slot_prompt_tokens(1) == res.body["tokens_cached"] > 0

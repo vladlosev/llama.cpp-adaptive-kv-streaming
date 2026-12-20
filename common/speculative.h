@@ -2,8 +2,10 @@
 
 #include "llama.h"
 #include "common.h"
+#include <algorithm>
 
 struct common_speculative;
+class llama_context_group;
 
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
@@ -37,6 +39,16 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
 
 common_params common_base_params_to_speculative(const common_params & params);
 
+// Partition complete native draft blocks; zero rows exclude a sequence. Failure preserves output.
+bool common_speculative_partition_draft_blocks(const std::vector<uint32_t> & rows,uint32_t microbatch,
+        std::vector<std::vector<llama_seq_id>> & output);
+
+// A noncausal draft keeps its serial block when only one request is active.
+inline int32_t common_speculative_dflash_draft_limit(int32_t maximum,int32_t requested,uint32_t active) noexcept {
+    if (!active || maximum<=0) return 0;
+    return active>1 && requested>=0 ? std::min(maximum,requested) : maximum;
+}
+
 struct common_speculative_output_limits {
     int32_t total;
     int32_t per_seq;
@@ -52,6 +64,11 @@ bool common_speculative_are_compatible(const llama_model * model_tgt, const llam
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq);
 
 void common_speculative_free(common_speculative * spec);
+
+struct common_speculative_ngram_context {
+    size_t begin = 0;
+    uint64_t generation = 0; // Zero keeps the original whole-prompt policy.
+};
 
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
@@ -79,12 +96,19 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    common_speculative_ngram_context ngram_context = {};
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
+// Rebind matched MTP or DFlash contexts at an idle boundary, before destroying old contexts.
+bool common_speculative_rebind(common_speculative * spec,llama_context * target,llama_context * draft);
+
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
+void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt,
+        common_speculative_ngram_context context);
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
@@ -94,6 +118,9 @@ void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+// A replayed correction advances the neural boundary without accepting an original proposal.
+void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id,
+        uint16_t boundary_row, uint16_t n_accepted);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
@@ -101,6 +128,22 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
+
+struct common_speculative_stats {
+    common_speculative_type type;
+    size_t n_call_begin;
+    size_t n_call_draft;
+    size_t n_call_accept;
+    size_t n_gen_drafts;
+    size_t n_acc_drafts;
+    size_t n_gen_tokens;
+    size_t n_acc_tokens;
+    size_t n_predict; // Successful DFlash/DSpark prediction forwards, not dispatcher calls.
+};
+
+// Snapshot host counters without synchronizing a backend.
+std::vector<common_speculative_stats> common_speculative_get_stats(const common_speculative * spec);
+common_speculative_type common_speculative_get_last_type(const common_speculative * spec, llama_seq_id seq_id);
 
 struct common_speculative_deleter {
     void operator()(common_speculative * s) { common_speculative_free(s); }
@@ -110,6 +153,7 @@ typedef std::unique_ptr<common_speculative, common_speculative_deleter> common_s
 
 struct common_speculative_init_result {
     common_speculative_init_result(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
+    common_speculative_init_result(common_params & params,llama_model * model_tgt,llama_context * ctx_tgt,llama_context_group * group);
     ~common_speculative_init_result();
 
     llama_model   * model();
@@ -123,3 +167,6 @@ private:
 using common_speculative_init_result_ptr = std::unique_ptr<common_speculative_init_result>;
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
+// The result owns optional sidecar weights and must outlive the group and its borrowed contexts.
+common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params,llama_model * model_tgt,
+    llama_context * ctx_tgt,llama_context_group * group);

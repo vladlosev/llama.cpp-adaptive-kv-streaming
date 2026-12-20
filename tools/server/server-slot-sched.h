@@ -4,6 +4,7 @@
 #include "server-task.h"
 
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <optional>
@@ -27,6 +28,8 @@ struct server_prompt {
     // a checkpoint does not change after it is created, so the prompt cache shares it with the slot instead of a copy
     std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
 
+    std::vector<uint8_t> speculative_state = {};
+
     // the lora config that the tokens were processed with, it follows the state to the prompt cache and back
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
@@ -39,6 +42,7 @@ struct server_prompt {
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        speculative_state.clear();
         n_system = -1;
         last_user_pos = -1;
     }
@@ -51,6 +55,7 @@ struct server_prompt {
         return server_prompt {
             tokens.clone(),
             checkpoints,
+            speculative_state,
             lora,
             n_system,
             last_user_pos,
@@ -81,7 +86,7 @@ struct server_prompt_cache_state {
     server_prompt_data data;
 
     size_t size() const {
-        size_t res = data.size();
+        size_t res = data.size() + prompt.speculative_state.size();
 
         for (const auto & ckpt : prompt.checkpoints) {
             res += ckpt->size();
@@ -202,6 +207,9 @@ struct server_prompt_cache {
     // restore the result of find_better into the slot `id_slot`
     // n_ctx_slot: longer prompts are not loaded from the disk
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
+
+    bool load(server_prompt & prompt, const server_tokens & tokens_new,
+            const std::function<bool(server_prompt_cache_state &)> & restore);
 
     void update();
 

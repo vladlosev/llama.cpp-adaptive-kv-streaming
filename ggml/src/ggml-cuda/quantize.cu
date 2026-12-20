@@ -693,6 +693,26 @@ static __global__ void quantize_mmq_q8_1(
     GGML_UNUSED(n_expert_used);
 }
 
+bool prepare_quantize_row_q8_1_cuda() {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    cudaFuncAttributes attributes{};
+    const auto check = [&](const void * kernel) {
+        const auto status = cudaFuncGetAttributes(&attributes, kernel);
+        if (status != cudaSuccess) {
+            GGML_LOG_ERROR("CUDA MMVQ activation preflight failed: %s\n", cudaGetErrorString(status));
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
+    };
+    if (!check((const void *) quantize_q8_1<float>) ||
+            !check((const void *) quantize_q8_1<nv_bfloat16>)) {
+        return false;
+    }
+#endif
+    return true;
+}
+
 // calls launch with x as const float * or const nv_bfloat16 *, the src1 types that the quantize kernels read
 template <typename F>
 static void quantize_launch_typed(const void * x, const ggml_type type_src1, const F & launch) {

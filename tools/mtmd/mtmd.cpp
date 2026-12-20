@@ -1,10 +1,15 @@
 #include "mtmd-subcontext.h"
+#include "mtmd-graph.h"
 #include "models/models.h"
 #include "mtmd-impl.h"
 #include "mtmd.h"
 #include "mtmd-internal.h"
 #include "mtmd-audio.h"
 #include "mtmd-image.h"
+#include "mtmd-workspace.h"
+#include "mtmd-session.h"
+#include "mtmd-embeddings.h"
+#include "mtmd-projector-storage.h"
 #include "debug/mtmd-debug.h"
 
 #include "llama.h"
@@ -554,6 +559,7 @@ struct mtmd_batch {
     mtmd_context * ctx;
     std::vector<const mtmd_input_chunk *> entries;
     mtmd_output output;
+    mtmd_embedding_output output_embd;
     bool encoded = false;
     mtmd_batch(mtmd_context * ctx): ctx(ctx) {}
     int32_t output_offset(const mtmd_input_chunk * chunk) const {
@@ -906,12 +912,51 @@ struct mtmd_context {
     // batching
     int32_t batch_max_tokens;
 
+    // managed projector storage and vision compute workspace
+    bool no_alloc = false;
+    bool defer_weights = false;
+    bool weight_busy = false;
+    std::shared_ptr<mtmd_projector_metadata> weight_metadata;
+    std::shared_ptr<mtmd_projector_weights> weights;
+    std::unique_ptr<mtmd_projector_residency> weight_residency;
+    std::unique_ptr<mtmd_compute_workspace> workspace;
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void * cb_eval_user_data = nullptr;
+
+    mtmd_projector_residency_hooks weight_hooks() {
+        return {
+            [this] { ggml_backend_sched_synchronize(backends->sched.get()); return true; },
+            [this] {
+                const int max_nodes = ctx_v ? ctx_v->max_nodes : (models.v ? models.v->max_nodes : 8192);
+                if (!workspace) {
+                    auto retired = std::make_unique<mtmd_compute_workspace>(backends->sched.get(), backends->ptrs, size_t(max_nodes));
+                    if (!retired->supported()) return false;
+                    workspace = std::move(retired);
+                }
+                if (!workspace->release()) return false;
+                workspace.reset();
+                ggml_backend_sched_reset(backends->sched.get());
+                if (ctx_v) ctx_v->is_allocated = false;
+                if (ctx_a) ctx_a->is_allocated = false;
+                if (ctx_gen_a) ctx_gen_a->is_allocated = false;
+                return true;
+            }};
+    }
+
+    ~mtmd_context() {
+        weight_busy = true;
+        weight_residency.reset();
+        workspace.reset();
+        weights.reset();
+        weight_metadata.reset();
+    }
+
     // TODO @ngxson : add timings
 
     mtmd_context(const char * mmproj_fname,
                    const llama_model * text_model,
                    const mtmd_context_params & ctx_params,
-                   bool no_alloc = false) :
+                   bool no_alloc = false, bool defer_weights = false) :
         print_timings   (ctx_params.print_timings),
         n_threads       (ctx_params.n_threads),
         media_marker    (ctx_params.media_marker),
@@ -920,6 +965,10 @@ struct mtmd_context {
         text_model      (text_model),
         batch_max_tokens(ctx_params.batch_max_tokens)
     {
+        this->no_alloc = no_alloc;
+        this->defer_weights = defer_weights;
+        this->cb_eval = ctx_params.cb_eval;
+        this->cb_eval_user_data = ctx_params.cb_eval_user_data;
         if (ctx_params.image_marker != nullptr) {
             throw std::runtime_error("custom image_marker is not supported anymore, use media_marker instead");
         }
@@ -1410,7 +1459,11 @@ struct mtmd_context {
                     // <|image> ... (image embeddings) ... <image|>
                     img_beg = "<|image>";
                     img_end = "<image|>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
+                    if (proj_type_v() == PROJECTOR_TYPE_GEMMA4V) {
+                        image_preproc = std::make_unique<mtmd_image_preprocessor_gemma4>(models.v.get());
+                    } else {
+                        image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
+                    }
                 } break;
             case PROJECTOR_TYPE_DEEPSEEKOCR:
             case PROJECTOR_TYPE_DEEPSEEKOCR2:
@@ -1699,6 +1752,26 @@ private:
     }
 };
 
+// One host submission owns the projector weights until its graph/output work returns.
+struct mtmd_weight_operation {
+    mtmd_context * ctx;
+    bool entered = false;
+    explicit mtmd_weight_operation(mtmd_context * ctx) : ctx(ctx) {
+        if (!ctx || ctx->weight_busy) return;
+        if (ctx->weight_residency) {
+            if (!ctx->weight_residency->begin(ctx->weight_residency->generation())) return;
+        } else if (ctx->weights) {
+            // eager binding tracked by shared ownership
+        }
+        ctx->weight_busy = entered = true;
+    }
+    ~mtmd_weight_operation() {
+        if (!entered) return;
+        if (ctx->weight_residency) ctx->weight_residency->end();
+        ctx->weight_busy = false;
+    }
+};
+
 mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
         const struct mtmd_context_params ctx_params) {
@@ -1708,6 +1781,11 @@ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return nullptr;
     }
+}
+
+mtmd_context * mtmd_init_from_file_deferred(const char * path,const llama_model * model,mtmd_context_params params) {
+    try { return new mtmd_context(path,model,params,false,true); }
+    catch (const std::exception & error) { LOG_ERR("%s: %s\n",__func__,error.what()); return nullptr; }
 }
 
 void mtmd_free(mtmd_context * ctx) {
@@ -2859,6 +2937,8 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         LOG_WRN("mtmd_encode_chunk has no effect for text chunks\n");
         return 0;
     }
+    mtmd_weight_operation weights(ctx);
+    if (!weights.entered) return 1;
     output.release_buffer();
     out_embd.clear();
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
@@ -2957,6 +3037,8 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {
+        mtmd_weight_operation weights(ctx);
+        if (!weights.entered) return 1;
         ctx->output.release_buffer();
         return mtmd_encode_impl(ctx, image_tokens, ctx->output);
     } catch (const std::exception & e) {
@@ -4925,10 +5007,12 @@ void mtmd_batch_free(mtmd_batch * batch) {
 void mtmd_batch_clear(mtmd_batch * batch) {
     batch->entries.clear();
     batch->output.release_buffer();
+    batch->output_embd.clear();
     batch->encoded = false;
 }
 
 int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk) {
+    if (!batch || !batch->ctx || !chunk) return 1;
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
         LOG_ERR("%s: text chunk is not supported in batch\n", __func__);
         return 1;
@@ -4940,47 +5024,26 @@ int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk)
         return 1;
     }
 
-    if (batch->entries.empty()) {
-        // batch must have at least one chunk
-        batch->entries.push_back(chunk);
-        return 0;
-    }
-
-    if (!ctx->support_batch) {
-        // if no batching support, batch can only have one single chunk
-        return 2; // "batch too large" error code
-    }
-
-    int32_t new_n_tokens = batch->n_tokens() + (int32_t)mtmd_input_chunk_get_n_tokens(chunk);
-    if (new_n_tokens > batch->ctx->batch_max_tokens) {
-        return 2; // "batch too large" error code
-    }
-
-    auto & first_chunk = batch->entries[0];
-    if (first_chunk->can_batch_with(*chunk)) {
-        batch->entries.push_back(chunk);
-        batch->output.release_buffer();
-        batch->encoded = false;
-        return 0;
-    }
-
-    return 3; // "cannot batch" error code
+    const auto limit = batch->ctx->batch_max_tokens > 0 ? size_t(batch->ctx->batch_max_tokens) : 0;
+    const int32_t result = mtmd_batch_validate_chunk(batch->entries, chunk, ctx->support_batch, limit);
+    if (result != 0) return result;
+    batch->entries.push_back(chunk);
+    batch->output.release_buffer();
+    batch->output_embd.clear();
+    batch->encoded = false;
+    return 0;
 }
 
-static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
-    if (batch->entries.empty()) {
+static mtmd::input_chunk_ptr mtmd_batch_prepare_chunk(mtmd_batch * batch) {
+    if (!batch || batch->entries.empty()) {
         LOG_ERR("%s: batch is empty\n", __func__);
-        return 1;
+        return {};
     }
     for (const auto * chunk : batch->entries) {
         if (chunk->is_placeholder()) {
             LOG_ERR("%s: chunk is placeholder\n", __func__);
-            return 1;
+            return {};
         }
-    }
-
-    if (batch->entries.size() == 1) {
-        return mtmd_encode_chunk_impl(batch->ctx, batch->entries.front(), batch->output);
     }
 
     // represent the whole batch as one single chunk
@@ -5011,16 +5074,367 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
         }
     } else {
         LOG_ERR("%s: unsupported chunk type\n", __func__);
-        return 1;
+        return {};
     }
 
+    return batch_chunk;
+}
+
+static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
+    if (!batch || !batch->ctx) return 1;
+    auto batch_chunk = mtmd_batch_prepare_chunk(batch);
+    if (!batch_chunk) return 1;
     LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
             __func__, batch->entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
-    int32_t res = mtmd_encode_chunk_impl(
-        batch->ctx,
-        batch_chunk.get(),
-        batch->output);
-    return res;
+    const int32_t res = mtmd_encode_chunk_impl(batch->ctx, batch_chunk.get(), batch->output);
+    if (res != 0) return res;
+    const size_t n_embd = (size_t) batch->ctx->n_embd_out();
+    const size_t n_expected = (size_t) batch->n_tokens() * n_embd;
+    float * data = batch->output.data();
+    if (!data || batch->output.host.size() != n_expected) return 1;
+    std::vector<float> values(data, data + n_expected);
+    std::vector<mtmd_embedding_chunk> chunks;
+    chunks.reserve(batch->entries.size());
+    for (const auto * chunk : batch->entries) {
+        chunks.push_back({chunk, mtmd_input_chunk_get_n_tokens(chunk)});
+    }
+    return batch->output_embd.publish(chunks, n_embd, values) ? 0 : 1;
+}
+
+static bool mtmd_measure_compute_workspace_impl(mtmd_context * ctx, const mtmd_image_f32_batch & batch,
+        std::vector<ggml_backend_memory_workspace_group> & output,
+        ggml_backend_buffer_type_t compute_type) {
+    if (!ctx || !ctx->ctx_v || batch.entries.empty()) return false;
+    auto * sctx = ctx->ctx_v.get();
+    if (!sctx->support_batch && batch.entries.size() > size_t(sctx->model.n_temporal_merge())) return false;
+    auto & backends = *ctx->backends;
+    if (compute_type && compute_type != backends.bufts.front()) {
+        if (!ggml_backend_supports_buft(backends.backend, compute_type)) return false;
+        auto types = backends.bufts;
+        types.front() = compute_type;
+        ggml_backend_sched_ptr next(ggml_backend_sched_new(backends.ptrs.data(), types.data(),
+            int(types.size()), size_t(sctx->max_nodes), false, true));
+        if (!next) return false;
+        auto owner = std::make_unique<mtmd_compute_workspace>(next.get(), backends.ptrs, size_t(sctx->max_nodes));
+        if (!owner->supported()) return false;
+        if (ctx->workspace && !ctx->workspace->release()) return false;
+        ggml_backend_sched_synchronize(backends.sched.get());
+        if (!owner->retire_graph()) return false;
+        ctx->workspace.reset();
+        backends.sched = std::move(next);
+        backends.bufts = std::move(types);
+        if (ctx->cb_eval) {
+            ggml_backend_sched_set_eval_callback(backends.sched.get(), ctx->cb_eval, ctx->cb_eval_user_data);
+        }
+        ctx->workspace = std::move(owner);
+    }
+    if (!ctx->workspace) {
+        auto owner = std::make_unique<mtmd_compute_workspace>(backends.sched.get(), backends.ptrs, size_t(sctx->max_nodes));
+        if (!owner->supported()) return false;
+        ctx->workspace = std::move(owner);
+    }
+    if (!ctx->workspace->release()) return false;
+    if (sctx->flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
+        sctx->flash_attn_type = MTMD_FLASH_ATTN_TYPE_ENABLED;
+        auto * probe = mtmd_get_graph_builder(sctx, batch)->build();
+        for (int i = 0; i < ggml_graph_n_nodes(probe); ++i) {
+            auto * node = ggml_graph_node(probe, i);
+            if (node->op == GGML_OP_FLASH_ATTN_EXT && !ggml_backend_supports_op(backends.backend, node)) {
+                sctx->flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
+                break;
+            }
+        }
+    }
+    auto * graph = mtmd_get_graph_builder(sctx, batch)->build();
+    return ctx->workspace->measure(graph, output);
+}
+
+// Describe resident leaves for graph-size planning only; no weight upload or backend tensor initialization occurs.
+static bool mtmd_measure_vision_phase_impl(mtmd_context * ctx, const mtmd_image_f32_batch & batch, ggml_backend_buffer_t parent,
+        size_t & weight_bytes, std::vector<ggml_backend_memory_workspace_group> & groups) {
+    if (!ctx || !parent || ctx->weight_busy || !ctx->weight_metadata || ctx->weights ||
+            !ctx->weight_residency || ctx->weight_residency->ready()) return false;
+    struct description {
+        mtmd_context & ctx;
+        ggml_backend_buffer_ptr view;
+        std::vector<std::pair<ggml_tensor *, ggml_tensor>> saved;
+        explicit description(mtmd_context & ctx) : ctx(ctx) { ctx.weight_busy = true; }
+        ~description() { for (const auto & entry : saved) *entry.first = entry.second; ctx.weight_busy = false; }
+    } scoped(*ctx);
+    auto * type = ggml_backend_buffer_get_type(parent);
+    const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx->weight_metadata->context(), type);
+    if (!bytes || bytes > ggml_backend_buffer_get_size(parent)) return false;
+    scoped.view.reset(ggml_backend_buffer_view(parent, 0, bytes));
+    if (!scoped.view) return false;
+    ggml_backend_buffer_set_usage(scoped.view.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    const auto base = uintptr_t(ggml_backend_buffer_get_base(scoped.view.get()));
+    const size_t alignment = ggml_backend_buft_get_alignment(type);
+    if (!base || !alignment) return false;
+    size_t cursor = 0;
+    for (auto * tensor = ggml_get_first_tensor(ctx->weight_metadata->context()); tensor;
+            tensor = ggml_get_next_tensor(ctx->weight_metadata->context(), tensor)) {
+        if (tensor->data || tensor->buffer || tensor->extra) return false;
+        const size_t padding = (alignment - (base + cursor) % alignment) % alignment;
+        const size_t needed = ggml_backend_buft_get_alloc_size(type, tensor);
+        if (padding > bytes - cursor || needed > bytes - cursor - padding) return false;
+        cursor += padding;
+        scoped.saved.emplace_back(tensor, *tensor);
+        tensor->buffer = scoped.view.get();
+        tensor->data = reinterpret_cast<void *>(base + cursor);
+        cursor += needed;
+    }
+    std::vector<ggml_backend_memory_workspace_group> measured;
+    if (!mtmd_measure_compute_workspace_impl(ctx, batch, measured, type)) return false;
+    groups = std::move(measured);
+    weight_bytes = bytes;
+    return true;
+}
+
+// The same combined chunk drives both measurement and execution, including temporal merges.
+bool mtmd_batch_measure_compute_workspace(mtmd_batch * batch,std::vector<ggml_backend_memory_workspace_group> & output,
+        ggml_backend_buffer_type_t compute_type) {
+    try {
+        if (!batch || !batch->ctx) return false;
+        auto chunk=mtmd_batch_prepare_chunk(batch);
+        if (!chunk || !chunk->tokens_image || !batch->ctx->ctx_v) return false;
+        mtmd_weight_operation weights(batch->ctx);
+        return weights.entered &&
+            mtmd_measure_compute_workspace_impl(batch->ctx,chunk->tokens_image->batch_f32,output,compute_type);
+    } catch (const std::exception & error) {
+        LOG_ERR("%s: %s\n",__func__,error.what());
+        return false;
+    }
+}
+
+bool mtmd_batch_quote_vision_phase(mtmd_batch * batch,ggml_backend_buffer_t parent,mtmd_vision_phase_requirements & output) {
+    try {
+        if (!batch || !batch->ctx) return false;
+        auto chunk = mtmd_batch_prepare_chunk(batch);
+        mtmd_vision_phase_requirements next;
+        if (!parent || !chunk || !chunk->tokens_image || !batch->ctx->ctx_v ||
+                !mtmd_measure_vision_phase_impl(batch->ctx,chunk->tokens_image->batch_f32,parent,next.weight_bytes,next.groups)) return false;
+        auto * type = ggml_backend_buffer_get_type(parent);
+        for (const auto & group : next.groups) {
+            auto & bytes = group.buft == type ? next.device_compute_bytes : next.host_compute_bytes;
+            if (group.buft != type && !ggml_backend_buft_is_host(group.buft)) return false;
+            if (group.size > SIZE_MAX-bytes) return false;
+            bytes += group.size;
+        }
+        if (!next.device_compute_bytes || !batch->ctx->workspace || !batch->ctx->workspace->details(type,next.workspace)) return false;
+        output = std::move(next);
+        return true;
+    } catch (const std::exception & error) { LOG_ERR("%s: %s\n",__func__,error.what()); return false; }
+}
+bool mtmd_batch_measure_vision_phase(mtmd_batch * batch,ggml_backend_buffer_t parent,mtmd_vision_phase_requirements & output) {
+    mtmd_vision_phase_requirements next;
+    if (!parent || !mtmd_batch_quote_vision_phase(batch,parent,next) ||
+            next.weight_bytes>ggml_backend_buffer_get_size(parent) ||
+            next.device_compute_bytes>ggml_backend_buffer_get_size(parent)-next.weight_bytes) return false;
+    output=std::move(next);return true;
+}
+
+mtmd_context * mtmd_batch_context(mtmd_batch * batch) noexcept { return batch ? batch->ctx : nullptr; }
+
+bool mtmd_get_vision_geometry(mtmd_context * ctx, mtmd_vision_geometry & output) {
+    if (!ctx || !ctx->ctx_v) return false;
+    const auto type=ctx->ctx_v->model.proj_type;
+    mtmd_vision_geometry next;
+    if (type==PROJECTOR_TYPE_QWEN3VL) next.family="qwen3vl";
+    else if (type==PROJECTOR_TYPE_GEMMA4V || type==PROJECTOR_TYPE_GEMMA4UV) next.family="gemma4";
+    else return false;
+    const auto & h=ctx->ctx_v->model.hparams;
+    if (h.patch_size<=0 || h.n_merge<=0 || h.patch_size>1024/h.n_merge) return false;
+    const int alignment=h.patch_size*h.n_merge;
+    const int area=alignment*alignment;
+    next.patch_size=h.patch_size;next.merge=h.n_merge;
+    next.min_tokens=std::max(1,h.image_min_pixels/area);
+    next.max_tokens=h.image_max_pixels/area;
+    if (next.max_tokens<next.min_tokens || next.max_tokens>65536 ||
+            (next.family=="gemma4" && next.max_tokens>1120)) return false;
+    output=std::move(next);
+    return true;
+}
+
+bool mtmd_vision_shape_for_budget(const mtmd_vision_geometry & g, int budget,
+        int ratio_width, int ratio_height, mtmd_vision_shape & output) {
+    if ((g.family!="qwen3vl" && g.family!="gemma4") || g.patch_size<=0 || g.merge<=0 ||
+            g.patch_size>1024/g.merge || g.min_tokens<=0 || g.max_tokens<g.min_tokens ||
+            g.max_tokens>65536 || budget<g.min_tokens || budget>g.max_tokens ||
+            ratio_width<=0 || ratio_height<=0 || ratio_width>16 || ratio_height>16 ||
+            (g.family=="gemma4" && budget>1120)) return false;
+    const int alignment=g.patch_size*g.merge;
+    if (uint64_t(budget)*alignment*alignment>INT32_MAX) return false;
+    const int scale=int(std::sqrt(double(budget)/(ratio_width*ratio_height)))+1;
+    const int64_t width=int64_t(alignment)*ratio_width*scale;
+    const int64_t height=int64_t(alignment)*ratio_height*scale;
+    if (width>65536 || height>65536 || width*height>INT32_MAX) return false;
+    mtmd_hparams h;
+    h.patch_size=g.patch_size;h.n_merge=g.merge;
+    h.image_min_pixels=g.min_tokens*alignment*alignment;
+    h.image_max_pixels=budget*alignment*alignment;
+    const mtmd_image_size original{int(width),int(height)};
+    const auto size=g.family=="gemma4" ? mtmd_image_preprocessor_gemma4::target_size(h,original) :
+        mtmd_image_preprocessor_dyn_size::get_target_size(h,original);
+    if (size.width<=0 || size.height<=0 || size.width%alignment || size.height%alignment) return false;
+    mtmd_vision_shape next;
+    next.width=size.width;next.height=size.height;next.input_width=int(width);next.input_height=int(height);
+    next.budget=budget;next.tokens=size_t(size.width/alignment)*(size.height/alignment);
+    if (!next.tokens || next.tokens>size_t(budget)) return false;
+    output=next;
+    return true;
+}
+
+size_t mtmd_vision_weight_bytes(mtmd_context * ctx, ggml_backend_buffer_type_t type) {
+    if (!ctx || !type) return 0;
+    if (ctx->weight_metadata) {
+        return ggml_backend_alloc_ctx_tensors_from_buft_size(ctx->weight_metadata->context(),type);
+    }
+    if (ctx->ctx_v) {
+        return ggml_backend_alloc_ctx_tensors_from_buft_size(ctx->ctx_v->model.ctx_data.get(),type);
+    }
+    return 0;
+}
+
+ggml_backend_t mtmd_vision_backend(mtmd_context * ctx) {
+    return ctx && ctx->backends ? ctx->backends->backend : nullptr;
+}
+
+bool mtmd_measure_vision_shape(mtmd_context * ctx, ggml_backend_buffer_t parent,
+        const mtmd_vision_shape & shape, mtmd_vision_phase_requirements & output) {
+    mtmd_vision_geometry g;
+    if (!parent || !mtmd_get_vision_geometry(ctx,g)) return false;
+    const int alignment=g.patch_size*g.merge;
+    if (shape.width<=0 || shape.height<=0 || shape.width>65536 || shape.height>65536 ||
+            shape.width%alignment || shape.height%alignment ||
+            size_t(shape.width/alignment)*(shape.height/alignment)!=shape.tokens ||
+            !shape.tokens || shape.tokens>size_t(g.max_tokens)) return false;
+    mtmd_image_f32 image;
+    image.set_size({shape.width,shape.height},true,false);
+    mtmd_image_f32_batch batch;
+    batch.entries.push_back(std::move(image));
+    mtmd_vision_phase_requirements next;
+    if (!mtmd_measure_vision_phase_impl(ctx,batch,parent,next.weight_bytes,next.groups)) return false;
+    const auto type=ggml_backend_buffer_get_type(parent);
+    for (const auto & group : next.groups) {
+        if (group.buft!=type && !ggml_backend_buft_is_host(group.buft)) return false;
+        auto & bytes=group.buft==type ? next.device_compute_bytes : next.host_compute_bytes;
+        if (group.size>SIZE_MAX-bytes) return false;
+        bytes+=group.size;
+    }
+    if (!next.weight_bytes || !next.device_compute_bytes || !ctx->workspace || !ctx->workspace->details(type,next.workspace)) return false;
+    output=std::move(next);
+    return true;
+}
+
+bool mtmd_batch_vision_shape(const mtmd_batch * batch, mtmd_vision_shape & output) {
+    if (!batch || batch->entries.size()!=1) return false;
+    const auto * chunk=batch->entries.front();
+    if (!chunk || !chunk->tokens_image || chunk->tokens_image->batch_f32.entries.size()!=1) return false;
+    const auto size=chunk->tokens_image->batch_f32.entries.front().get_size();
+    mtmd_vision_shape next;
+    next.width=size.width;next.height=size.height;next.tokens=mtmd_input_chunk_get_n_tokens(chunk);
+    output=next;
+    return true;
+}
+
+bool mtmd_attach_compute_workspace(mtmd_context * ctx,const std::vector<ggml_backend_memory_lease_t> & leases) {
+    mtmd_weight_operation weights(ctx);
+    return weights.entered && ctx->workspace && ctx->workspace->attach(leases);
+}
+
+bool mtmd_borrow_compute_workspace(mtmd_context * ctx,llama_context_memory & parent) {
+    mtmd_weight_operation weights(ctx);
+    return weights.entered && ctx->workspace && ctx->workspace->borrow(parent);
+}
+
+bool mtmd_release_compute_workspace(mtmd_context * ctx) {
+    if (!ctx || ctx->weight_busy) return false;
+    if (!ctx->workspace) return true;
+    struct gate {
+        mtmd_context & ctx;
+        explicit gate(mtmd_context & ctx) : ctx(ctx) { ctx.weight_busy = true; }
+        ~gate() { ctx.weight_busy = false; }
+    } closed(*ctx);
+    return ctx->workspace->release();
+}
+
+// Internal vision owner borrow; metadata and backend storage share the returned lifetime.
+std::shared_ptr<const mtmd_projector_weights> mtmd_acquire_projector_weights(const mtmd_context * ctx) noexcept {
+    if (!ctx || ctx->weight_busy || !ctx->ctx_v) return {};
+    return ctx->weight_residency ? ctx->weight_residency->acquire() : ctx->weights;
+}
+
+bool mtmd_unload_projector_weights(mtmd_context * ctx) noexcept {
+    if (!ctx || ctx->weight_busy || ctx->no_alloc || !ctx->ctx_v) return false;
+    try {
+        if (!ctx->weight_residency && (!ctx->weights || ctx->weights.use_count() != 1)) return false;
+        struct gate {
+            mtmd_context & ctx;
+            explicit gate(mtmd_context & ctx) : ctx(ctx) { ctx.weight_busy = true; }
+            ~gate() { ctx.weight_busy = false; }
+        } closed(*ctx);
+        if (!ctx->weight_residency) {
+            const int max_nodes = ctx->ctx_v->max_nodes;
+            if (!ctx->workspace) {
+                auto verified = std::make_unique<mtmd_compute_workspace>(ctx->backends->sched.get(),ctx->backends->ptrs,size_t(max_nodes));
+                if (!verified->supported()) return false;
+                ctx->workspace = std::move(verified);
+            }
+            if (!ctx->workspace->supported()) return false;
+            auto owner = mtmd_projector_residency::create(ctx->weights,ggml_backend_get_default_buffer_type(ctx->backends->backend),ctx->weight_hooks());
+            if (!owner) return false;
+            ctx->weight_residency = std::move(owner);
+            ctx->weights.reset();
+        }
+        return ctx->weight_residency->unload();
+    } catch (...) { return false; }
+}
+bool mtmd_reload_projector_weights(mtmd_context * ctx,mtmd_progress_callback progress,void * user_data) noexcept {
+    if (!ctx || ctx->weight_busy || ctx->no_alloc || !ctx->ctx_v) return false;
+    if (!ctx->weight_residency) return bool(ctx->weights);
+    struct gate {
+        mtmd_context & ctx;
+        explicit gate(mtmd_context & ctx) : ctx(ctx) { ctx.weight_busy = true; }
+        ~gate() { ctx.weight_busy = false; }
+    } closed(*ctx);
+    return ctx->weight_residency->reload(progress,user_data);
+}
+bool mtmd_reload_projector_weights_in(mtmd_context * ctx,ggml_backend_memory_lease_t lease,mtmd_progress_callback progress,void * user_data) noexcept {
+    if (!ctx || ctx->weight_busy || ctx->no_alloc || !ctx->ctx_v || !ctx->weight_residency) return false;
+    struct gate {
+        mtmd_context & ctx;
+        explicit gate(mtmd_context & ctx) : ctx(ctx) { ctx.weight_busy = true; }
+        ~gate() { ctx.weight_busy = false; }
+    } closed(*ctx);
+    return ctx->weight_residency->reload_in(lease,progress,user_data);
+}
+
+// Retain host rows without retaining the projector, scheduler, batch, or input chunk.
+bool mtmd_batch_acquire_output_embd(const mtmd_batch * batch, const mtmd_input_chunk * chunk,
+        mtmd_embedding_view & output) noexcept {
+    return batch && batch->output_embd.acquire(chunk, output);
+}
+
+// Cancellation drops the batch's ownership, but in-flight consumers keep their own views.
+void mtmd_batch_clear_output_embd(mtmd_batch * batch) noexcept {
+    if (batch) batch->output_embd.clear();
+}
+
+// Keep the legacy single-image rule; the batch-token limit applies when combining chunks.
+int32_t mtmd_batch_validate_chunk(const std::vector<const mtmd_input_chunk *> & entries,
+        const mtmd_input_chunk * chunk, bool support_batch, size_t max_tokens) noexcept {
+    if (!chunk || chunk->type == MTMD_INPUT_CHUNK_TYPE_TEXT) return 1;
+    if (entries.empty()) return 0;
+    if (!support_batch) return 2;
+    size_t tokens = mtmd_input_chunk_get_n_tokens(chunk);
+    if (tokens > max_tokens) return 2;
+    for (const auto * entry : entries) {
+        if (!entry) return 1;
+        const size_t rows = mtmd_input_chunk_get_n_tokens(entry);
+        if (rows > max_tokens - tokens) return 2;
+        tokens += rows;
+    }
+    return entries.front()->can_batch_with(*chunk) ? 0 : 3;
 }
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {
@@ -5037,13 +5451,7 @@ int32_t mtmd_batch_encode(mtmd_batch * batch) {
 }
 
 float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk) {
-    const int32_t offset = batch->output_offset(chunk);
-    if (offset < 0) {
-        return nullptr;
-    }
-    float * data = batch->output.data();
-    const size_t width = batch->ctx->n_embd_out();
-    return (offset + mtmd_input_chunk_get_n_tokens(chunk))*width <= batch->output.host.size() ? data + offset*width : nullptr;
+    return batch ? batch->output_embd.borrow(chunk) : nullptr;
 }
 
 bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {
@@ -5071,6 +5479,17 @@ bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk
 
 bool mtmd_decode_use_mrope(const mtmd_context * ctx) {
     return ctx->pos_type == MTMD_POS_TYPE_MROPE;
+}
+
+bool mtmd_vision_phase_compatible(const mtmd_context * ctx,const llama_model * model) noexcept {
+    if (!ctx || !model || !ctx->ctx_v || ctx->ctx_a) return false;
+    const auto rope=llama_model_rope_type(model);
+    if (mtmd_decode_use_mrope(ctx)) return rope==LLAMA_ROPE_TYPE_MROPE || rope==LLAMA_ROPE_TYPE_IMROPE;
+    if (ctx->proj_type_v()!=PROJECTOR_TYPE_GEMMA4V || rope!=LLAMA_ROPE_TYPE_NEOX ||
+            !mtmd_decode_use_non_causal(ctx,nullptr)) return false;
+    char architecture[32];
+    const auto length=llama_model_meta_val_str(model,"general.architecture",architecture,sizeof(architecture));
+    return length>0 && size_t(length)<sizeof(architecture) && !std::strcmp(architecture,"gemma4");
 }
 
 bool mtmd_support_vision(const mtmd_context * ctx) {

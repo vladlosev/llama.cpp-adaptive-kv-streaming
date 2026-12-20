@@ -916,6 +916,23 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.mmproj_use_gpu = params.mmproj_device != nullptr;
     }
 
+    if (params.kv_stream_pool_bytes && params.shared_device_memory_bytes) {
+        throw std::invalid_argument("error: --kv-stream-pool-mib and --shared-device-memory-mib are mutually exclusive\n");
+    }
+
+    if (params.kv_stream_auxiliary_layers && !params.kv_stream_pool_bytes && !params.shared_device_memory_bytes) {
+        throw std::invalid_argument("error: --kv-stream-auxiliary-layers requires a KV stream pool or shared arena\n");
+    }
+    const bool streamed_mtp = common_params_uses_streamed_mtp(params);
+    if (const auto * error=common_streamed_kv_config_error(params)) throw std::invalid_argument(error);
+    if (const auto * error=common_streamed_dflash_config_error(params)) throw std::invalid_argument(error);
+    if (streamed_mtp &&
+            params.speculative.need_n_rs_seq() > 3) {
+        throw std::invalid_argument("error: attached MTP KV streaming supports at most 3 draft tokens\n");
+    }
+    if (params.no_kv_stream_rs_rollback && !streamed_mtp) {
+        throw std::invalid_argument("error: --no-kv-stream-rs-rollback requires an attached MTP KV layer\n");
+    }
     if (params.prompt_cache_all && (params.interactive || params.interactive_first)) {
         throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
     }
@@ -2463,6 +2480,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_OFFLOAD"));
     add_opt(common_arg(
+        {"--kv-stream-pool-mib"}, "N",
+        "legacy serial CUDA KV pool in MiB; excludes compute workspaces and is mutually exclusive with --shared-device-memory-mib (requires -fa on, --fit off)",
+        [](common_params & params, int value) {
+            if (value < 0 || size_t(value) > SIZE_MAX/1048576) throw std::invalid_argument("invalid KV stream pool size");
+            params.kv_stream_pool_bytes = size_t(value)*1048576;
+        }
+    ));
+    add_opt(common_arg(
+        {"--kv-stream-arena-mib", "--shared-device-memory-mib"}, "N",
+        "exact shared device-local phase budget in MiB for compute workspace and streaming KV grants; mutually exclusive with --kv-stream-pool-mib (requires -fa on, --fit off)",
+        [](common_params & params, int value) {
+            if (value < 0 || size_t(value) > SIZE_MAX/1048576) throw std::invalid_argument("invalid shared device memory size");
+            params.shared_device_memory_bytes = size_t(value)*1048576;
+        }
+    ).set_env("LLAMA_ARG_SHARED_DEVICE_MEMORY_MIB"));
+    add_opt(common_arg(
+        {"--kv-stream-auxiliary-layers"}, "N",
+        "legacy consistency check for the model-derived MTP KV layer count (omit for automatic detection; requires a KV stream pool or arena)",
+        [](common_params & params, int value) {
+            if (value < 0) throw std::invalid_argument("invalid auxiliary KV layer count");
+            params.kv_stream_auxiliary_layers = uint32_t(value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--no-kv-stream-rs-rollback"},
+        "use full target checkpoints instead of recurrent rollback for serial MTP KV streaming",
+        [](common_params & params) { params.no_kv_stream_rs_rollback = true; }
+    ).set_env("LLAMA_ARG_NO_KV_STREAM_RS_ROLLBACK"));
+    add_opt(common_arg(
+        {"--recurrent-rollback"}, "MODE",
+        "required for recurrent speculative decoding: ram, vram (full state), or compact (qualified compact VRAM state); no default",
+        [](common_params & params, const std::string & value) {
+            if (value == "ram") params.recurrent_rollback = COMMON_RECURRENT_ROLLBACK_RAM;
+            else if (value == "vram") params.recurrent_rollback = COMMON_RECURRENT_ROLLBACK_VRAM;
+            else if (value == "compact") params.recurrent_rollback = COMMON_RECURRENT_ROLLBACK_COMPACT;
+            else throw std::invalid_argument("recurrent rollback mode must be ram, vram, or compact");
+        }
+    ).set_env("LLAMA_ARG_RECURRENT_ROLLBACK"));
+    add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
         string_format("whether to enable weight repacking (default: %s)", params.no_extra_bufts ? "disabled" : "enabled"),
@@ -2669,6 +2725,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_examples({LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--vision-memory-report"},
+        "load a shared-arena vision configuration, print its shape-admission report as JSON, and exit",
+        [](common_params & params) { params.vision_memory_report = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--image-min-tokens"}, "N",
         "minimum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)",
@@ -4270,6 +4331,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_k = kv_cache_type_from_str(value);
+            params.speculative.draft.cache_type_k_explicit = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"));
     add_opt(common_arg(
@@ -4283,6 +4345,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_v = kv_cache_type_from_str(value);
+            params.speculative.draft.cache_type_v_explicit = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
     add_opt(common_arg(

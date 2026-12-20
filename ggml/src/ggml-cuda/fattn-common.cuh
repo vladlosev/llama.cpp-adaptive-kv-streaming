@@ -8,6 +8,7 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
+#include "fattn-launch-plan.h"
 
 #include <cstdint>
 
@@ -429,6 +430,42 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
     }
 }
 
+// Stream F32 rows with the same per-value FP16 rounding as stock's conversion plane.
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f32_as_f16(
+    const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+    GGML_UNUSED(Q_q8);
+    GGML_UNUSED(Q_ds_v);
+    constexpr int cpy_ne = ggml_cuda_get_max_cpy_bytes()/4;
+    const auto * source = reinterpret_cast<const float2 *>(K_c);
+    float sum = 0.0f;
+#pragma unroll
+    for (int first = 0; first < D/2; first += nthreads*cpy_ne) {
+#pragma unroll
+        for (int pair = 0; pair < cpy_ne; ++pair) {
+            const half2 value = __float22half2_rn(source[first+(threadIdx.x%nthreads)*cpy_ne+pair]);
+#ifdef V_DOT2_F32_F16_AVAILABLE
+            ggml_cuda_mad(sum, value, static_cast<const half2 *>(Q_v)[first/nthreads+pair]);
+#else
+            ggml_cuda_mad(sum, __half22float2(value), static_cast<const float2 *>(Q_v)[first/nthreads+pair]);
+#endif
+        }
+    }
+    return sum;
+}
+
+// Match stock F32-to-F16 conversion before the ordinary vector value arithmetic.
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_f32_as_f16(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
+    const auto * source = static_cast<const float *>(vx)+i0;
+#pragma unroll
+    for (int i = 0; i < ne; ++i) {
+        const half value = __float2half_rn(source[i]);
+        if constexpr (std::is_same_v<T, half>) static_cast<half *>(dst)[i] = value;
+        else static_cast<float *>(dst)[i] = __half2float(value);
+    }
+}
+
 // Quantized K/V data is dequantized while it is loaded, the tile has the same layout as for FP16 data.
 // KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
 // dequantize_KV writes ne values per call.
@@ -746,6 +783,14 @@ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, 
 template <int DV>
 void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
 
+template <int DV>
+const void * ggml_cuda_fattn_combine_results_kernel();
+
+// Shape queries follow the native selector and stop before storage or kernel submission.
+bool ggml_cuda_fattn_workspace_query_launch(ggml_backend_cuda_context & ctx,const ggml_tensor * dst,
+        fattn_kernel_t kernel,int threads,size_t shared_bytes,int batch,int value_width,
+        int columns,int head_columns,bool stream_k,bool sparse,bool async_kv_preload);
+
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
@@ -754,6 +799,8 @@ void launch_fattn(
     const int warp_size = WARP_SIZE, const bool async_kv_preload = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
+    if (ggml_cuda_fattn_workspace_query_launch(ctx,dst,fattn_kernel,nwarps*warp_size,nbytes_shared,
+            nbatch_fa,DV,ncols1,ncols2,stream_k,use_sparse,async_kv_preload)) return;
 
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -959,46 +1006,18 @@ void launch_fattn(
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
 
-        auto should_use_stream_k = [prefer_whole_tiles](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
-            const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
-            const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
-
-            if (prefer_whole_tiles && tiles_efficiency_percent >= 75) {
-                return false;
-            }
-            if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) {
-                return true;
-            }
-            if (amd_wmma_available(cc) && DKQ == 64) {
-                return true; // TODO better configuration
-            }
-            return tiles_efficiency_percent < 75;
-        };
-
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+        const bool force_stream_k = (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) ||
+            (amd_wmma_available(cc) && Q->ne[0] == 64);
+        ggml_cuda_fattn_stream_k_plan plan;
+        GGML_ASSERT(ggml_cuda_fattn_stream_k_plan_make(
+            ntiles_dst, ntiles_KV, max_blocks, force_stream_k, prefer_whole_tiles, plan));
 
-        blocks_num.x = ntiles_dst;
+        blocks_num.x = plan.blocks;
         blocks_num.y = 1;
         blocks_num.z = 1;
 
-        if(use_stream_k) {
-            const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
-            // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
-            // Only do this if the occupancy loss from rounding is acceptable.
-            const int nblocks_stream_k_rounded = (nblocks_stream_k_raw / ntiles_dst) * ntiles_dst;
-            const int max_efficiency_loss_percent = 5;
-            const int efficiency_loss_percent = nblocks_stream_k_rounded > 0
-                ? 100 * (nblocks_stream_k_raw - nblocks_stream_k_rounded) / nblocks_stream_k_raw
-                : 100;
-            const int nblocks_stream_k = efficiency_loss_percent <= max_efficiency_loss_percent
-                ? nblocks_stream_k_rounded
-                : nblocks_stream_k_raw;
-
-            blocks_num.x = nblocks_stream_k;
-        }
-
-        if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
+        if (plan.needs_fixup) { // Fixup is only needed if the SMs work on fractional tiles.
             dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
         }
     } else {

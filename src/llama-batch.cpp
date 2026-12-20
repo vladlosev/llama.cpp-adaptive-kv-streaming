@@ -89,8 +89,9 @@ llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed
 bool llama_batch_allocr::init(
         const llama_batch_ext & batch_inp,
         const llama_vocab & vocab,
-        bool output_all) {
+        bool output_all, const float * hidden) {
     clear();
+    embd_h = hidden;
 
     this->vocab        = &vocab;
     this->n_embd       = batch_inp.n_embd > 0 ? batch_inp.n_embd : batch_inp.n_embd_inp;
@@ -862,7 +863,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     //   n_keep_tail tokens remaining for a future ubatch, so that the trailing n_keep_tail tokens
     //   of each seq are never split across ubatches
     if (n_keep_tail > 0) {
-        GGML_ASSERT(n_ubatch > n_keep_tail);
+        GGML_ASSERT(n_ubatch >= n_keep_tail);
 
         auto n_remaining = [&](uint32_t s) {
             return (uint32_t) (seq_set_map[cur_seq_set[s]].size() - cur_idx[s]);
@@ -981,6 +982,7 @@ void llama_batch_allocr::clear() {
 
     batch = {};
     embd_tensor = nullptr;
+    embd_h = nullptr;
 
     token_vec   .clear();
     embd_vec    .clear();
@@ -1049,6 +1051,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->embd_state.resize(n_state_all);
     udata->embd_row  .resize(has_row ? n_tokens : 0);
     udata->embd_state_row.resize(has_srow ? n_tokens : 0);
+    if (embd_h) udata->embd_h.resize(size_t(n_tokens)*n_embd);
     udata->pos       .resize(n_pos_all);
     udata->n_seq_id  .resize(n_tokens);
     udata->seq_id    .resize(n_tokens);
@@ -1073,6 +1076,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         if (use_embd) {
             memcpy(udata->embd.data() + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
+        if (embd_h) memcpy(udata->embd_h.data()+i*n_embd,embd_h+size_t(idxs[i])*n_embd,n_embd*sizeof(float));
 
         if (mixed) {
             udata->type[i] = is_embd_vec[idxs[i]];
@@ -1154,6 +1158,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
         /*.data         =*/ std::move(udata),
     };
+    if (embd_h) res.embd_h = res.data->embd_h.data();
 
     if (debug > 0) {
         LLAMA_LOG_DEBUG("%s: added ubatch to split:\n", __func__);

@@ -140,6 +140,9 @@ flake.lock
 /run-chat.sh
 /run-spec.sh
 /.ccache/
+/.ci-cuda/
+/.ci-cccl/
+/cuda-compile-diagnostics/
 
 # IDE
 

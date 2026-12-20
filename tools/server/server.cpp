@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <clocale>
+#include <cstdio>
 #include <exception>
 #include <mutex>
 #include <signal.h>
@@ -131,6 +132,11 @@ static server_role_type server_role_detect(const common_params & params, server_
 static bool server_prepare_params(common_params & params, server_role_type role_type) {
     if (role_type != SERVER_ROLE_ROUTER && !params.service_sock.empty()) {
         SRV_ERR("%s", "--service-sock needs router mode, remove the model options (-m, -hf, ...) and spawn models through the service\n");
+        return false;
+    }
+
+    if (params.vision_memory_report && role_type == SERVER_ROLE_ROUTER) {
+        SRV_ERR("%s", "vision memory reporting requires a specific model\n");
         return false;
     }
 
@@ -889,6 +895,19 @@ static int server_run_instance(common_params & params, server_role & role, commo
         ctx_http.join();
         SRV_ERR("%s", "exiting due to model loading error\n");
         return 1;
+    }
+
+    if (params.vision_memory_report) {
+        int status = 0;
+        try {
+            std::printf("%s\n", ctx_server.get_vision_memory_report().dump().c_str());
+        } catch (const std::exception & error) {
+            SRV_ERR("vision memory report: %s\n", error.what());
+            status = 1;
+        }
+        clean_up();
+        ctx_http.join();
+        return status;
     }
 
     routes.update_meta(ctx_server);

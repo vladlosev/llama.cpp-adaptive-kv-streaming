@@ -6,6 +6,7 @@
 #include "common.h"
 
 #include "../src/llama-ext.h"
+#include "../src/llama-context.h"
 
 #include "fit.h"
 #include "log.h"
@@ -29,6 +30,7 @@
 #include <random>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -1076,7 +1078,7 @@ bool tty_enable_ansi() {
 //
 
 // TODO: move to common/sampling
-static void common_init_sampler_from_model(
+void common_init_sampler_from_model(
     const llama_model * model,
     common_params_sampling & sparams) {
 
@@ -1134,6 +1136,27 @@ static void common_init_sampler_from_model(
     get_int32(llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT),        sparams.mirostat,        common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT);
     get_float(llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_TAU),    sparams.mirostat_tau,    common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_TAU);
     get_float(llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_ETA),    sparams.mirostat_eta,    common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_ETA);
+
+    const auto * vocab=llama_model_get_vocab(model);
+    if (sparams.ignore_eos && llama_vocab_eos(vocab) == LLAMA_TOKEN_NULL) {
+        COM_WRN("%s", "vocab does not have an EOS token, ignoring --ignore-eos\n");
+        sparams.ignore_eos = false;
+    }
+
+    // initialize once
+    for (llama_token i = 0; i < llama_vocab_n_tokens(vocab); i++) {
+        if (llama_vocab_is_eog(vocab, i)) {
+            COM_TRC("added %s logit bias = %f\n", common_token_to_piece(vocab, i).c_str(), -INFINITY);
+            sparams.logit_bias_eog.push_back({i, -INFINITY});
+        }
+    }
+
+    if (sparams.ignore_eos) {
+        // add EOG biases to the active set of logit biases
+        sparams.logit_bias.insert(
+                sparams.logit_bias.end(),
+                sparams.logit_bias_eog.begin(), sparams.logit_bias_eog.end());
+    }
 }
 
 struct common_init_result::impl {
@@ -1734,6 +1757,183 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+bool common_params_uses_streamed_mtp(const common_params & params) {
+    return (params.kv_stream_pool_bytes || params.shared_device_memory_bytes) &&
+        std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+}
+
+bool common_params_uses_streamed_dflash(const common_params & params) {
+    if (!params.kv_stream_pool_bytes && !params.shared_device_memory_bytes) return false;
+    const auto & types = params.speculative.types;
+    return std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end() ||
+           std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != types.end();
+}
+
+const char * common_streamed_kv_config_error(const common_params & params) {
+    if (!params.kv_stream_pool_bytes && !params.shared_device_memory_bytes) return nullptr;
+    if ((common_params_uses_streamed_mtp(params) || common_params_uses_streamed_dflash(params)) &&
+            (params.speculative.draft.cache_type_k_explicit || params.speculative.draft.cache_type_v_explicit)) {
+        return "adaptive KV speculation inherits target cache types; remove draft KV overrides and use --cache-type-k/--cache-type-v";
+    }
+    const auto cache_type = [](ggml_type type) {
+        switch (type) {
+            case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16: case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: return true;
+            default: return false;
+        }
+    };
+    if (!cache_type(params.cache_type_k) || !cache_type(params.cache_type_v)) {
+        return "adaptive KV streaming requires upstream cache types; backend kernels are checked during context initialization";
+    }
+    return nullptr;
+}
+
+const char * common_streamed_dflash_verification_error(const common_params & params, uint32_t & depth) {
+    if (params.speculative.draft.n_max < 1 || params.speculative.draft.n_max > 7) {
+        return "adaptive DFlash2 supports 1-7 draft tokens";
+    }
+    bool ngram = false;
+    for (auto type : params.speculative.types) {
+        if (type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V) ngram = true;
+        else if (type != COMMON_SPECULATIVE_TYPE_NONE &&
+                type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH &&
+                type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            return "adaptive DFlash2 verification supports only DFlash2 and K4V proposal sources";
+        }
+    }
+    const auto & map = params.speculative.ngram_map_k4v;
+    if (ngram && (!map.size_m || map.size_m > 7)) {
+        return "adaptive DFlash2+K4V requires --spec-ngram-map-k4v-size-m 1-7; longer continuations are not admitted";
+    }
+    if (ngram && (!map.size_n || map.size_n > 1024 || !map.min_hits)) {
+        return "adaptive DFlash2+K4V requires lookup length 1-1024 and positive minimum hits";
+    }
+    if (params.n_batch <= 0 || params.n_ubatch < 0) {
+        return "adaptive DFlash2 requires a positive batch and nonnegative microbatch limit";
+    }
+    depth = uint32_t(common_speculative_n_max(&params.speculative));
+    const int32_t microbatch = params.n_ubatch == 0 ? params.n_batch : std::min(params.n_batch, params.n_ubatch);
+    if (uint32_t(microbatch) < depth + 1) {
+        return "adaptive DFlash2 verification block must fit the effective target microbatch";
+    }
+    return nullptr;
+}
+
+const char * common_streamed_dflash_config_error(const common_params & params) {
+    if (!common_params_uses_streamed_dflash(params)) return nullptr;
+    if (const auto * error = common_streamed_kv_config_error(params)) return error;
+    if (!params.shared_device_memory_bytes || params.kv_stream_pool_bytes || params.fit_params)
+        return "adaptive DFlash2 requires a declared --kv-stream-arena-mib budget and --fit off";
+    const bool dflash = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end();
+    const bool dflash2 = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end();
+    if (dflash && dflash2) {
+        return "adaptive DFlash2 cannot mix DFlash and DFlash2 proposal sources";
+    }
+    const bool grouped=params.n_parallel>1 && uint32_t(params.n_parallel)<=llama_max_parallel_sequences() && params.kv_unified;
+    if ((params.n_parallel != 1 && !grouped) || params.kv_stream_auxiliary_layers ||
+            std::any_of(params.speculative.types.begin(),params.speculative.types.end(),[](auto type) {
+                return type != COMMON_SPECULATIVE_TYPE_NONE &&
+                    type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH &&
+                    type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 &&
+                    type != COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V;
+            })) return "adaptive DFlash2 requires serial or valid unified multi-slot execution, no auxiliary MTP layers and optional ngram-map-k4v only";
+    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED)
+        return "adaptive DFlash2 requires -fa on";
+    uint32_t depth = 0;
+    if (const auto * error = common_streamed_dflash_verification_error(params, depth)) return error;
+    const auto & draft=params.speculative.draft;
+    const auto cache_type=[](ggml_type type) {
+        switch (type) {
+            case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16: case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: return true;
+            default: return false;
+        }
+    };
+    if (!cache_type(params.cache_type_k) || !cache_type(params.cache_type_v) ||
+            !cache_type(draft.cache_type_k) || !cache_type(draft.cache_type_v))
+        return "adaptive DFlash2 requires upstream KV cache types; backend kernels are checked during context initialization";
+    return nullptr;
+}
+
+uint32_t common_kv_stream_auxiliary_layers(const common_params & params, int32_t model_nextn_layers,
+        bool shares_target_kv) {
+    if (!common_params_uses_streamed_mtp(params)) {
+        if (params.kv_stream_auxiliary_layers) {
+            throw std::invalid_argument("the auxiliary KV layer setting requires streamed embedded MTP");
+        }
+        return 0;
+    }
+    if (shares_target_kv) {
+        if (!params.speculative.has_dft() || params.kv_stream_auxiliary_layers ||
+                std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](auto type) {
+                    return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                })) {
+            throw std::invalid_argument("shared-target MTP requires a separate assistant and no auxiliary KV layers or other speculative mode");
+        }
+        return 0;
+    }
+    if (params.speculative.has_dft()) {
+        throw std::invalid_argument("adaptive KV requires embedded MTP, not a separate draft model");
+    }
+    if (std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](auto type) {
+            return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+        })) {
+        throw std::invalid_argument("adaptive KV speculation supports only draft-mtp");
+    }
+    if (model_nextn_layers <= 0) {
+        throw std::invalid_argument("the loaded model reports no MTP layers");
+    }
+    const uint32_t count = uint32_t(model_nextn_layers);
+    if (params.kv_stream_auxiliary_layers && params.kv_stream_auxiliary_layers != count) {
+        throw std::invalid_argument(string_format(
+            "--kv-stream-auxiliary-layers %u does not match the model's %u MTP layers",
+            params.kv_stream_auxiliary_layers, count));
+    }
+    return count;
+}
+
+uint32_t common_kv_stream_verify_max(const common_params & params,bool shares_target_kv) {
+    if (!shares_target_kv || !common_params_uses_streamed_mtp(params)) return 0;
+    (void)common_kv_stream_auxiliary_layers(params,0,true);
+    if (const auto * error=common_streamed_kv_config_error(params)) throw std::invalid_argument(error);
+    const int32_t depth=params.speculative.draft.n_max;
+    if (depth < 1 || depth > 3) throw std::invalid_argument("shared-target MTP supports 1-3 draft tokens");
+    const int32_t rows=depth+1;
+    const bool grouped=params.n_parallel>1 && uint32_t(params.n_parallel)<=llama_max_parallel_sequences() &&
+        params.shared_device_memory_bytes && !params.kv_stream_pool_bytes && params.kv_unified;
+    if ((params.n_parallel != 1 && !grouped) || params.n_batch <= 0 || params.n_ubatch < 0 ||
+            (params.n_ubatch == 0 ? params.n_batch : std::min(params.n_batch,params.n_ubatch)) < rows) {
+        throw std::invalid_argument("shared-target MTP requires serial or valid unified arena slots and verification within the target microbatch");
+    }
+    return uint32_t(rows);
+}
+
+static void common_resolve_streaming_context_params(const common_params & params,const llama_model * model,
+        llama_context_params & cparams) {
+    if (!model) throw std::invalid_argument("context metadata resolution requires a loaded model");
+    char architecture[32]={};
+    const bool shared_target_kv=params.speculative.has_dft() &&
+        llama_model_meta_val_str(model,"general.architecture",architecture,sizeof(architecture))==6 && !std::strcmp(architecture,"gemma4");
+    cparams.kv_stream_auxiliary_layers=common_kv_stream_auxiliary_layers(params,llama_model_n_layer_nextn(model),shared_target_kv);
+    cparams.kv_stream_verify_max=common_kv_stream_verify_max(params,shared_target_kv);
+    if (shared_target_kv && common_params_uses_streamed_mtp(params)) cparams.n_rs_seq=0;
+    if (cparams.n_rs_seq && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model)) &&
+            params.recurrent_rollback==COMMON_RECURRENT_ROLLBACK_UNSPECIFIED) {
+        throw std::invalid_argument("recurrent speculative decoding requires an explicit --recurrent-rollback ram, vram, or compact");
+    }
+}
+
+struct llama_context_params common_context_params_to_llama(const common_params & params,const llama_model * model) {
+    auto cparams=common_context_params_to_llama(params);
+    common_resolve_streaming_context_params(params,model,cparams);
+    return cparams;
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     common_moe_cache_fit(params);
@@ -1754,7 +1954,16 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         return;
     }
 
-    const llama_vocab * vocab = llama_model_get_vocab(model);
+    try {
+        common_resolve_streaming_context_params(params,model,cparams);
+    } catch (const std::invalid_argument & error) {
+        COM_ERR("%s\n", error.what());
+        return;
+    }
+    if (cparams.kv_stream_auxiliary_layers) {
+        COM_INF("adaptive MTP: using %u auxiliary KV layer(s) from model metadata\n", cparams.kv_stream_auxiliary_layers);
+    }
+
 
     // these decision models return a score for each token via the embeddings output
     // TODO: maybe improve this in the future
@@ -1818,26 +2027,6 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     // TODO: fix naming
     common_init_sampler_from_model(model, params.sampling);
 
-    if (params.sampling.ignore_eos && llama_vocab_eos(vocab) == LLAMA_TOKEN_NULL) {
-        COM_WRN("%s", "vocab does not have an EOS token, ignoring --ignore-eos\n");
-        params.sampling.ignore_eos = false;
-    }
-
-    // initialize once
-    for (llama_token i = 0; i < llama_vocab_n_tokens(vocab); i++) {
-        if (llama_vocab_is_eog(vocab, i)) {
-            COM_TRC("added %s logit bias = %f\n", common_token_to_piece(vocab, i).c_str(), -INFINITY);
-            params.sampling.logit_bias_eog.push_back({i, -INFINITY});
-        }
-    }
-
-    if (params.sampling.ignore_eos) {
-        // add EOG biases to the active set of logit biases
-        params.sampling.logit_bias.insert(
-                params.sampling.logit_bias.end(),
-                params.sampling.logit_bias_eog.begin(), params.sampling.logit_bias_eog.end());
-    }
-
     // init the backend samplers as part of the context creation
     pimpl->samplers.resize(cparams.n_seq_max);
     pimpl->samplers_seq_config.resize(cparams.n_seq_max);
@@ -1847,7 +2036,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         pimpl->samplers_seq_config[i] = { i, common_sampler_get(pimpl->samplers[i].get()) };
     }
 
-    if (params.sampling.backend_sampling) {
+    // Embedding contexts output every token and do not need token sampling at startup.
+    if (params.sampling.backend_sampling && !cparams.embeddings) {
         cparams.samplers   = pimpl->samplers_seq_config.data();
         cparams.n_samplers = pimpl->samplers_seq_config.size();
     }
@@ -1993,7 +2183,12 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
         if (llama_model_has_encoder(model)) {
             common_batch batch = common_batch_get_one(lctx, tmp);
-            llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get());
+            const int32_t status = llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get());
+            if (status != 0) {
+                COM_ERR("model warmup encode failed, status = %d\n", status);
+                res->pimpl->context.reset();
+                return res;
+            }
             llama_token decoder_start_token_id = llama_model_decoder_start_token(model);
             if (decoder_start_token_id == LLAMA_TOKEN_NULL) {
                 decoder_start_token_id = bos;
@@ -2006,7 +2201,12 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             common_batch batch = common_batch_get_one(lctx, tmp);
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
-            llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            const int32_t status = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (status != 0) {
+                COM_ERR("model warmup decode failed, status = %d\n", status);
+                res->pimpl->context.reset();
+                return res;
+            }
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
@@ -2054,6 +2254,11 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     auto * mem = llama_get_memory(ctx);
     if (mem == nullptr) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    }
+
+    // Shared-KV MTP owns no appendable cache; a two-token probe is invalid for its hidden-conditioned TG1 input.
+    if (llama_get_ctx_other(ctx) && llama_model_n_layer_nextn(llama_get_model(ctx)) > 0) {
+        return COMMON_CONTEXT_SEQ_RM_TYPE_PART;
     }
 
     if (llama_n_rs_seq(ctx) > 0) {
@@ -2206,10 +2411,21 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
     auto cparams = llama_context_default_params();
+    cparams.recurrent_rollback_ram = params.recurrent_rollback == COMMON_RECURRENT_ROLLBACK_RAM;
+    cparams.recurrent_rollback_compact = params.recurrent_rollback == COMMON_RECURRENT_ROLLBACK_COMPACT;
 
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
-    cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    const bool streamed_mtp = common_params_uses_streamed_mtp(params);
+    cparams.n_rs_seq          = (params.kv_stream_auxiliary_layers && !streamed_mtp) || params.no_kv_stream_rs_rollback ?
+                                0 : params.speculative.need_n_rs_seq();
+    if (common_params_uses_streamed_dflash(params)) {
+        uint32_t depth = 0;
+        if (const auto * error = common_streamed_dflash_verification_error(params, depth)) {
+            throw std::invalid_argument(error);
+        }
+        cparams.n_rs_seq = depth;
+    }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
@@ -2232,6 +2448,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
     cparams.offload_kqv       = !params.no_kv_offload;
+    cparams.kv_stream_pool_bytes = params.kv_stream_pool_bytes;
+    cparams.shared_device_memory_bytes = params.shared_device_memory_bytes;
+    cparams.kv_stream_auxiliary_layers = params.kv_stream_auxiliary_layers;
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
@@ -2889,11 +3108,11 @@ bool common_prompt_batch_decode(
 }
 
 size_t common_prompt_checkpoint::size() const {
-    return data_tgt.size() + data_dft.size() + data_spec.size();
+    return data_tgt.size() + data_dft.size() + data_spec.size() + (streamed ? streamed->payload_size() : 0);
 }
 
 bool common_prompt_checkpoint::empty() const {
-    return data_tgt.empty();
+    return data_tgt.empty() && !streamed;
 }
 
 void common_prompt_checkpoint::clear() {
@@ -2904,7 +3123,7 @@ void common_prompt_checkpoint::clear() {
 
     data_tgt.clear();
     data_dft.clear();
-    data_spec.clear();
+    data_spec.clear();streamed.reset();
 }
 
 void common_prompt_checkpoint::update_pos(

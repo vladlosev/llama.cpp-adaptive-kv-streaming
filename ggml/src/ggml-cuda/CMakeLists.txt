@@ -70,6 +70,8 @@ if (CUDAToolkit_FOUND)
         endif()
     endif()
 
+    include(${CMAKE_CURRENT_SOURCE_DIR}/architectures.cmake)
+    ggml_cuda_check_toolkit_architectures("${CUDAToolkit_VERSION}" "${CMAKE_CUDA_ARCHITECTURES}")
     enable_language(CUDA)
 
     if (GGML_CUDA_CCCL_VERSION)
@@ -116,6 +118,8 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/template-instances/fattn-tile-instance-f16-f16-dkq72-dv72.cu"
+        APPEND PROPERTY COMPILE_DEFINITIONS GGML_CUDA_FATTN72_WORKSPACE_METADATA)
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
@@ -124,15 +128,72 @@ if (CUDAToolkit_FOUND)
     ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
+    # Compile private streamed geometries without changing stock attention dispatch.
+    get_source_file_property(KV_STREAM_FA_DEFINITIONS "${CMAKE_CURRENT_SOURCE_DIR}/fattn.cu" COMPILE_DEFINITIONS)
+    foreach(KV_STREAM_KEY IN ITEMS F32 F16 BF16 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0)
+        set(KV_STREAM_COMPILED_KEY ${KV_STREAM_KEY})
+        if (KV_STREAM_KEY STREQUAL "F32")
+            set(KV_STREAM_COMPILED_KEY F16)
+        endif()
+        set(KV_STREAM_DEFAULT_NATIVE 0)
+        if (KV_STREAM_KEY MATCHES "^(F16|BF16|Q4_0|Q8_0)$")
+            set(KV_STREAM_DEFAULT_NATIVE 1)
+        endif()
+        # Generated streamed factories check the same stock compile-pair flags as fattn.cu.
+        set(KV_STREAM_KEY_FA_DEFINITIONS "")
+        foreach(KV_STREAM_FA_DEFINITION IN LISTS KV_STREAM_FA_DEFINITIONS)
+            if (KV_STREAM_FA_DEFINITION MATCHES "^GGML_CUDA_FA_${KV_STREAM_COMPILED_KEY}_")
+                list(APPEND KV_STREAM_KEY_FA_DEFINITIONS "${KV_STREAM_FA_DEFINITION}")
+            endif()
+        endforeach()
+        set(KV_STREAM_DIM 256)
+        set(KV_STREAM_SYMBOL ${KV_STREAM_KEY})
+        set(KV_STREAM_BUILD_VECTOR 1)
+        set(KV_STREAM_INSTANCE "${CMAKE_CURRENT_BINARY_DIR}/kv-stream-instance-${KV_STREAM_KEY}.cu")
+        configure_file(kv-stream-instance.cu.in "${KV_STREAM_INSTANCE}" @ONLY)
+        list(APPEND GGML_SOURCES_CUDA "${KV_STREAM_INSTANCE}")
+        set_property(SOURCE "${KV_STREAM_INSTANCE}" APPEND PROPERTY COMPILE_DEFINITIONS ${KV_STREAM_KEY_FA_DEFINITIONS})
+        set(KV_STREAM_TILE_INSTANCE "${CMAKE_CURRENT_BINARY_DIR}/kv-stream-tile-instance-${KV_STREAM_KEY}.cu")
+        configure_file(kv-stream-tile-instance.cu.in "${KV_STREAM_TILE_INSTANCE}" @ONLY)
+        list(APPEND GGML_SOURCES_CUDA "${KV_STREAM_TILE_INSTANCE}")
+        set_property(SOURCE "${KV_STREAM_TILE_INSTANCE}" APPEND PROPERTY COMPILE_DEFINITIONS ${KV_STREAM_KEY_FA_DEFINITIONS})
+        # Stock head-512 uses MMA/tile, not a new vector execution family.
+        set(KV_STREAM_DIM 512)
+        set(KV_STREAM_SYMBOL ${KV_STREAM_KEY}_D512)
+        set(KV_STREAM_BUILD_VECTOR 0)
+        set(KV_STREAM_TILE_INSTANCE "${CMAKE_CURRENT_BINARY_DIR}/kv-stream-tile-instance-${KV_STREAM_KEY}-D512.cu")
+        configure_file(kv-stream-tile-instance.cu.in "${KV_STREAM_TILE_INSTANCE}" @ONLY)
+        list(APPEND GGML_SOURCES_CUDA "${KV_STREAM_TILE_INSTANCE}")
+        set_property(SOURCE "${KV_STREAM_TILE_INSTANCE}" APPEND PROPERTY COMPILE_DEFINITIONS ${KV_STREAM_KEY_FA_DEFINITIONS})
+    endforeach()
+
+    include(${CMAKE_CURRENT_SOURCE_DIR}/kv-stream-runtime.cmake)
+    ggml_cuda_kv_stream_runtime_instances("${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" SRCS)
+    list(APPEND GGML_SOURCES_CUDA ${SRCS})
+
+    include(${CMAKE_CURRENT_SOURCE_DIR}/ci-objects.cmake)
+    ggml_cuda_ci_objects(GGML_SOURCES_CUDA ${GGML_SOURCES_CUDA})
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}
                             )
+    if (GGML_CUDA_CI_OBJECTS_FILE)
+        set_target_properties(ggml-cuda PROPERTIES LINKER_LANGUAGE CUDA)
+    endif()
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
+    endif()
+
+    # Exact replay is enabled only for the tested compiler/ISA pair. Other builds
+    # retain native rollback until their arithmetic and lifecycle fixtures qualify.
+    if (UNIX AND CMAKE_BUILD_TYPE STREQUAL "Release" AND
+            CMAKE_CUDA_COMPILER_VERSION VERSION_EQUAL "13.0.88" AND
+            CMAKE_CUDA_FLAGS STREQUAL "" AND CMAKE_CUDA_FLAGS_RELEASE STREQUAL "-O3 -DNDEBUG" AND
+            "${CMAKE_CUDA_ARCHITECTURES}" MATCHES "^120a(-real)?$")
+        target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_GDN_EXACT_SM120)
     endif()
 
     if (GGML_CUDA_FORCE_MMQ)
@@ -210,6 +271,9 @@ if (CUDAToolkit_FOUND)
 
     if (GGML_FATAL_WARNINGS)
         list(APPEND CUDA_FLAGS -Werror all-warnings)
+        if (MSVC)
+            list(APPEND CUDA_CXX_FLAGS /WX)
+        endif()
     endif()
 
     if (GGML_ALL_WARNINGS AND NOT MSVC)

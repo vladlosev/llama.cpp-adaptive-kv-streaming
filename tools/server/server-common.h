@@ -42,6 +42,13 @@ using json = common_json;
 
 using raw_buffer = std::vector<uint8_t>;
 
+// Qualify the serial no-speculation vision arena before model/projector allocation.
+bool server_uses_vision_arena(const common_params & params);
+const char * server_vision_arena_config_error(const common_params & params);
+struct server_task;
+const char * server_vision_arena_request_error(const server_task & task, bool streamed_mtp = false,
+    const common_params_speculative * configured = nullptr);
+
 template <typename T>
 static T json_value(const json & body, const std::string & key, const T & default_value) {
     // Fallback null to default value
@@ -166,6 +173,12 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
  * server_tokens is a helper to manage the input tokens and image for the server.
  * it is made this way to simplify the logic of KV cache management.
  */
+struct server_speculative_text {
+    llama_tokens tokens;
+    size_t ngram_begin = 0;
+    bool has_media = false;
+};
+
 struct server_tokens {
     bool has_mtmd = false;
 
@@ -247,6 +260,8 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    server_speculative_text get_speculative_text() const;
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 
@@ -321,6 +336,8 @@ void handle_media(
         const std::string & url,
         const std::string & media_path,
         bool allow_private_urls = false);
+bool repair_generated_utf8(std::string & text, size_t first_unsent, bool final = false);
+bool repair_generated_utf8(common_chat_input & input, size_t first_unsent, bool final = false);
 
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)

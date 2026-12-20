@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
+#include "llama-memory-requirements.h"
 
 #include <unordered_map>
 #include <vector>
@@ -12,6 +13,17 @@ struct llama_cparams;
 struct llama_hparams;
 struct llama_model;
 struct llama_context;
+class llama_kv_stream_model;
+class llama_kv_stream_group_model;
+struct llama_kv_stream_slot_projection;
+class llama_kv_stream_logical_cache;
+class llama_kv_stream_mtp_proxy;
+class llama_kv_stream_read_proxy;
+struct llama_kv_stream_next_consumer;
+class llama_context_memory;
+struct llama_memory_bounded_kv_layout;
+class llama_memory_bounded_kv;
+class llama_memory_bounded_kv_read;
 
 //
 // llama_kv_cache
@@ -41,6 +53,7 @@ public:
 
         std::vector<llama_seq_id> strm; // [ns]
         std::vector<idx_vec_t>    idxs; // [ns]
+        uint32_t next_head = UINT32_MAX; // restore cursor supplied by the primary cache
 
         uint32_t head() const {
             GGML_ASSERT(idxs.size() == 1);
@@ -52,6 +65,7 @@ public:
         void resize(size_t n) {
             strm.resize(n);
             idxs.resize(n);
+            next_head = UINT32_MAX;
         }
 
         size_t size() const {
@@ -71,6 +85,7 @@ public:
 
         void clear() {
             idxs.clear();
+            next_head = UINT32_MAX;
         }
 
         // check if indices are contiguous starting from head()
@@ -115,10 +130,81 @@ public:
         const  layer_share_cb & share,
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
-        // lightning indexer keys are rotated with the indexer RoPE parameters
+        const llama_memory_params * stream = nullptr,
                        bool   is_indexer = false);
+    llama_kv_cache(
+            const llama_model & model,
+                         bool   no_alloc,
+          const llama_hparams & hparams,
+                    ggml_type   type_k,
+                    ggml_type   type_v,
+                         bool   v_trans,
+                         bool   offload,
+                         bool   unified,
+                     uint32_t   kv_size,
+                     uint32_t   n_seq_max,
+                     uint32_t   n_swa,
+               llama_swa_type   swa_type,
+               llama_memory_t   mem_other,
+        const layer_filter_cb & filter,
+        const  layer_reuse_cb & reuse,
+        const  layer_share_cb & share,
+                 const char *   name_tag,
+                       bool   is_indexer);
 
-    ~llama_kv_cache() = default;
+    llama_kv_cache(
+            const llama_model & model,
+          const llama_hparams & hparams,
+                    ggml_type   type_k,
+                    ggml_type   type_v,
+                         bool   v_trans,
+                         bool   offload,
+                         bool   unified,
+                     uint32_t   kv_size,
+                     uint32_t   n_seq_max,
+                     uint32_t   n_pad,
+                     uint32_t   n_swa,
+               llama_swa_type   swa_type,
+               llama_memory_t   mem_other,
+        const layer_filter_cb & filter,
+        const  layer_reuse_cb & reuse,
+        const  layer_share_cb & share,
+                 const char *   name_tag = "",
+        const llama_memory_params * stream = nullptr);
+
+    ~llama_kv_cache();
+    llama_kv_stream_model * get_kv_stream() const noexcept { return kv_stream.get(); }
+    llama_kv_stream_group_model * get_group_model() const noexcept { return group_stream.get(); }
+    // Retire old reservation graphs first. Candidate ownership transfers only on complete native binding.
+    bool bind_group_model(std::unique_ptr<llama_kv_stream_group_model> & candidate,
+        const llama_kv_stream_slot_projection & projection);
+    // Replace shared full-cache roots with owned read-only metadata. The target and parent outlive all reader graphs.
+    bool attach_shared_stream_reader(llama_context_memory & parent, uint32_t max_queries);
+    // Arm only after preparing the parent's serial phase; release before any target mutation.
+    bool arm_shared_stream_reader();
+    bool release_shared_stream_reader() noexcept;
+    // Own view metadata for shared local roots. The target's native roots outlive this cache and all its graphs.
+    bool attach_shared_bounded_reader(const llama_memory_bounded_kv_read & source);
+    // The caller completes native readers before releasing this physical read pin.
+    bool arm_shared_bounded_reader(const llama_memory_bounded_kv_read & source) noexcept;
+    void release_shared_bounded_reader() noexcept;
+    // The stock device cache remains available for prefill and unsupported MTP phases.
+    // The caller must keep the target context (which owns the physical pool) alive.
+    bool attach_mtp_auxiliary_cache(std::shared_ptr<llama_kv_stream_logical_cache> cache,
+        llama_kv_stream_model * target);
+    bool set_mtp_span_mode(bool enable, size_t first = 0, uint32_t rows = 0);
+    bool complete_mtp_publication();
+    void set_next_target(bool final_use);
+    bool finish_serial_access();
+    bool retire_serial_access();
+    size_t mtp_span_attention_calls() const noexcept;
+    std::shared_ptr<llama_kv_stream_logical_cache> mtp_auxiliary_cache() const noexcept {
+        return attached_mtp_cache;
+    }
+    bool kv_stream_can_remove(llama_seq_id seq_id, llama_pos p0, llama_pos p1, size_t * retained = nullptr) const;
+    // A retained prefix needs every local row visible to its next query, not only full-cache backing.
+    bool bounded_prefix_available(const llama_kv_cells & full, size_t retained, llama_seq_id sequence = 0) const noexcept;
+    bool kv_stream_bounded_suffix_available(const llama_kv_cache & bounded,llama_seq_id sequence,llama_pos begin,llama_pos end) const;
 
     //
     // llama_memory_i
@@ -163,13 +249,38 @@ public:
 
     bool get_has_shift() const;
 
-    ggml_type type_k() const;
-    ggml_type type_v() const;
+    ggml_type type_k() const { return layers[0].k->type; }
+    ggml_type type_v() const { return layers[0].v->type; }
 
     std::vector<uint32_t> get_layer_ids() const;
+    // Protect native aliases after their source binds its final physical views.
+    bool protect_shared_views();
+    // First streamed source follows this cache's actual graph-layer order, not the target's layer count.
+    bool shared_stream_consumer(uint32_t query_tokens, llama_kv_stream_next_consumer & output) const noexcept;
+    // Describe one serial homogeneous SWA allocation without changing stock cells, tensors or masks.
+    bool describe_bounded_storage(uint64_t identity,uint64_t generation,uint32_t history_rows,
+            uint32_t headroom_rows,llama_memory_bounded_kv_layout & output) const;
+    // Retain existing SWA bytes without another device allocation. The caller gates writes and their completion.
+    std::unique_ptr<llama_memory_bounded_kv> retain_bounded_storage(uint64_t identity,uint64_t generation,
+            uint32_t history_rows,uint32_t headroom_rows,llama_memory_resource resource = {}) const;
+    bool bounded_storage_pending() const noexcept;
+    bool full_storage_pending() const noexcept { return full_pending; }
+    // Bind an empty deferred cache after retiring reservation graphs; old placeholder metadata stays alive.
+    bool bind_bounded_storage(ggml_backend_memory_lease_t lease);
+    // Capture native state and retire all graphs/readers first. Release roots and reset only their projection cells.
+    // Rebinding uses the existing deferred path; the caller restores the saved state before activation.
+    bool release_bounded_storage();
+    // Retire graphs/readers first. Preserve physical row order as well as native cell metadata.
+    bool park_bounded_storage();
+    bool restore_bounded_storage(ggml_backend_memory_lease_t lease);
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
+    uint32_t get_head(llama_seq_id seq_id) const;
+    // Match per-sequence checkpoint pruning without moving live rows or changing the cursor.
+    void prune_checkpoint_rows();
+    bool supports_mask_bounds() const;
 
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
@@ -247,6 +358,7 @@ public:
 
     void set_input_k_shift(ggml_tensor * dst) const;
 
+    bool mask_is_causal(bool causal_attn) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
@@ -296,6 +408,16 @@ private:
         ggml_tensor * v_rot = nullptr;
     };
 
+    std::unique_ptr<llama_kv_stream_mtp_proxy> mtp_proxy;
+    std::shared_ptr<llama_kv_stream_logical_cache> attached_mtp_cache;
+    std::unique_ptr<llama_kv_stream_model> kv_stream;
+    std::unique_ptr<llama_kv_stream_group_model> group_stream;
+    std::vector<std::unique_ptr<llama_kv_stream_read_proxy>> shared_readers;
+    ggml_context_ptr shared_read_metadata;
+    std::unique_ptr<llama_memory_bounded_kv_read> shared_bounded_read;
+    std::vector<uint32_t> shared_bounded_layers;
+    ggml_backend_buffer_t shared_bounded_buffer = nullptr;
+    uint64_t shared_bounded_source = 0, shared_bounded_generation = 0;
     bool v_trans = true;  // the value tensor is transposed
 
     const uint32_t n_seq_max = 1;
@@ -331,9 +453,13 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> retired_storage_metadata;
+    bool bounded_pending = false;
+    bool full_pending = false;
+    std::unique_ptr<ggml_backend_memory_lease,decltype(&ggml_backend_memory_lease_free)> bounded_lease{nullptr,ggml_backend_memory_lease_free};
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
-    // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
+    // Saved with row placement so restoration preserves subsequent allocation order.
     std::vector<uint32_t> v_heads;
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
@@ -371,6 +497,11 @@ private:
                llm_graph_result * res,
                   llama_context * lctx) const;
 
+    // build a reserve graph for a pending update such as K-shift, if any
+    ggml_cgraph * build_graph_update(llm_graph_result * res, llama_context * lctx) const override {
+        return build_graph_shift(res, lctx);
+    }
+
     struct cell_ranges_t {
         uint32_t strm;
 
@@ -381,10 +512,15 @@ private:
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
-    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
+    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr, const slot_info * saved_layout = nullptr, uint32_t saved_head = 0);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
+    struct bounded_parking_state;
+    std::unique_ptr<bounded_parking_state> parked_bounded;
+    std::vector<llama_seq_id> storage_selected_sequences;
+    bool selected_sequence_valid(llama_seq_id sequence) const noexcept;
+    bool selected_batch_valid(const llama_ubatch & batch) const noexcept;
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {
@@ -431,6 +567,10 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    bool kv_stream_begin(const llama_ubatch & ubatch, bool decode) const;
+    bool selected_indices(std::vector<uint32_t> & output) const;
+    bool prepare_mask_bounds(const llama_ubatch & ubatch, bool causal) const;
+    bool mtp_span_append(const llama_ubatch & ubatch) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -508,4 +648,5 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+    mutable std::vector<int32_t> mask_bounds;
 };

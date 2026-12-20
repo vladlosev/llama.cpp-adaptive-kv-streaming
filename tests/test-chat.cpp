@@ -8,6 +8,7 @@
 #include "../src/llama-grammar.h"
 #include "../src/unicode.h"
 #include "../tools/server/server-chat.h"
+#include "../tools/server/server-common.h"
 #include "chat-auto-parser.h"
 #include "chat.h"
 #include "json-schema-to-grammar.h"
@@ -9994,6 +9995,52 @@ static void test_reasoning_effort_caps() {
     assert_effort_rejected("models/templates/Cohere2MoE.jinja", {});
 }
 
+static void test_generated_utf8_repair() {
+    std::string split = "one \xE2\x81";
+    GGML_ASSERT(!repair_generated_utf8(split, 4));
+    GGML_ASSERT(split == "one \xE2\x81");
+    split += "\x84";
+    GGML_ASSERT(repair_generated_utf8(split, 4));
+    GGML_ASSERT(split == "one \xE2\x81\x84");
+
+    std::string malformed = "one \xE2\x81" "\n<think>";
+    GGML_ASSERT(repair_generated_utf8(malformed, 4));
+    GGML_ASSERT(malformed == "one \xEF\xBF\xBD" "\n<think>");
+    GGML_ASSERT(validate_utf8(malformed) == malformed.size());
+
+    std::string orphan = "x\x80" "y";
+    GGML_ASSERT(repair_generated_utf8(orphan, 0));
+    GGML_ASSERT(orphan == "x\xEF\xBF\xBD" "y");
+
+    std::string terminal = "x\xE2\x81";
+    GGML_ASSERT(repair_generated_utf8(terminal, 0, true));
+    GGML_ASSERT(terminal == "x\xEF\xBF\xBD");
+
+    common_chat_input input;
+    input.append("ok",11);
+    input.append("\xE2\x81",12);
+    input.append("\n<think>",13);
+    GGML_ASSERT(repair_generated_utf8(input,2));
+    GGML_ASSERT(input.text == "ok\xEF\xBF\xBD\n<think>");
+    GGML_ASSERT(input.tokens.size() == input.text.size());
+    GGML_ASSERT(input.tokens[0] == 11 && input.tokens[1] == LLAMA_TOKEN_NULL);
+    GGML_ASSERT(input.tokens[2] == LLAMA_TOKEN_NULL && input.tokens[4] == LLAMA_TOKEN_NULL);
+    GGML_ASSERT(input.tokens[5] == 13 && input.substr(5).text == "\n<think>");
+    input.truncate(6);
+    GGML_ASSERT(input.text == "ok\xEF\xBF\xBD\n" && input.tokens.size() == 6);
+    input.append("\xE2\x81",14);
+    const auto before = input;
+    GGML_ASSERT(!repair_generated_utf8(input,6));
+    GGML_ASSERT(input.text == before.text && input.tokens == before.tokens);
+    GGML_ASSERT(repair_generated_utf8(input,6,true));
+    GGML_ASSERT(input.tokens.size() == input.text.size() && input.tokens[5] == 13);
+    const auto final = input;
+    GGML_ASSERT(repair_generated_utf8(input,6,true));
+    GGML_ASSERT(input.text == final.text && input.tokens == final.tokens);
+    input.tokens.pop_back();
+    GGML_ASSERT(!repair_generated_utf8(input,0,true));
+}
+
 static void test_msg_diffs_compute() {
     LOG_DBG("%s\n", __func__);
     {
@@ -10144,6 +10191,7 @@ int main(int argc, char ** argv) {
     } else
 #endif
     {
+        test_generated_utf8_repair();
         test_msg_diffs_compute();
         test_msgs_oaicompat_json_conversion();
         test_msg_token_delimiters_split();

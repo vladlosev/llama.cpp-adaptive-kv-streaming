@@ -254,7 +254,7 @@ public:
     llm_graph_input_out_ids(
             const llama_hparams & hparams,
             const llama_cparams & cparams,
-            uint32_t n_outputs) : hparams(hparams), cparams(cparams), n_outputs(n_outputs) {}
+            int64_t n_outputs) : hparams(hparams), cparams(cparams), n_outputs(n_outputs) {}
     virtual ~llm_graph_input_out_ids() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -266,7 +266,7 @@ public:
     const llama_hparams hparams;
     const llama_cparams cparams;
 
-    const uint32_t n_outputs;
+    const int64_t n_outputs;
 };
 
 // random expert ids for the MoE GEMMs, for benchmarks only (env: LLAMA_MOE_RANDOM_ROUTING)
@@ -340,6 +340,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override;
+    bool can_reuse(const llama_memory_recurrent_context * memory, const llama_ubatch & batch);
 
     ggml_tensor * s_copy;  // I32 [n_rs]
 
@@ -347,6 +348,8 @@ public:
     // and shared across layers which use build_rs
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
+    ggml_tensor * compact_destinations = nullptr; // I32 [n_seqs]
+    ggml_tensor * compact_slots = nullptr; // I32 [n_seqs]
 
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
@@ -442,6 +445,7 @@ public:
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
     llm_attn_mask self_attn_mask;
+    uint32_t n_kv_cached = 0; // Compact input size does not track the K/V view length.
 
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
@@ -1008,6 +1012,8 @@ struct llm_graph_params {
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
             model == other.model &&
+            cparams.kv_stream_decode        == other.cparams.kv_stream_decode        &&
+            cparams.mtp_span_attention      == other.cparams.mtp_span_attention      &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
@@ -1019,6 +1025,14 @@ struct llm_graph_fused_node {
     llm_fused_op op;
     ggml_tensor * tensor;
     int il;
+};
+
+struct llm_graph_recurrent_snapshot {
+    ggml_tensor * tensor = nullptr;
+    uint32_t layer = 0, slot = 0;
+    bool value = false;
+    size_t offset = 0;
+    llama_seq_id sequence = 0;
 };
 
 class llm_graph_result {
@@ -1058,6 +1072,10 @@ public:
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 
     void add_fused_node(llm_graph_fused_node result);
+    void add_recurrent_snapshot(llm_graph_recurrent_snapshot result);
+    const std::vector<llm_graph_recurrent_snapshot> & get_recurrent_snapshots() const { return recurrent_snapshots; }
+    void add_recurrent_checkpoint(ggml_tensor * tensor, uint32_t layer) { recurrent_checkpoints.emplace_back(tensor,layer); }
+    const std::vector<std::pair<ggml_tensor *,uint32_t>> & get_recurrent_checkpoints() const { return recurrent_checkpoints; }
 
     // Hadamard-transformed activations, keyed by (input, rotation): folded weights that read the same activation share one transform
     ggml_tensor * get_hdmd_input(const ggml_tensor * cur, const ggml_tensor * rot) const;
@@ -1075,6 +1093,9 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    // Final post-transform MTP producer rows, before stock SET_ROWS quantization.
+    ggml_tensor * t_mtp_k = nullptr;
+    ggml_tensor * t_mtp_v = nullptr;
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1090,6 +1111,8 @@ public:
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
+    std::vector<llm_graph_recurrent_snapshot> recurrent_snapshots;
+    std::vector<std::pair<ggml_tensor *,uint32_t>> recurrent_checkpoints;
 
     std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> hdmd_inputs;
 

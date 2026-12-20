@@ -83,6 +83,8 @@ if (WIN32)
 endif()
 
 if (MSVC)
+    # Backend C entry points can propagate exceptions from C++ callbacks.
+    string(REGEX REPLACE "(^|[ \t])/EHsc($|[ \t])" "\\1/EHs\\2" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
     add_compile_options("$<$<COMPILE_LANGUAGE:C>:/utf-8>")
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8>")
     add_compile_options("$<$<COMPILE_LANGUAGE:C>:/bigobj>")
@@ -212,6 +214,11 @@ add_compile_options(
 #
 # 3rd-party
 #
+
+# Avoid mixing CMake's default static CUDA runtime with ggml's shared runtime.
+if (WIN32 AND GGML_CUDA AND NOT GGML_STATIC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
+    set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+endif()
 
 if (LLAMA_USE_SYSTEM_GGML)
     message(STATUS "Using system-provided libggml, skipping ggml build")

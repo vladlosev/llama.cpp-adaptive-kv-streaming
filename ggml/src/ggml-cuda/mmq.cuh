@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 
 #include "common-arch.cuh"
 #include "common-context.cuh"
@@ -1311,3 +1312,73 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
         mul_mat_q_switch_fusion<type, fallback, prec_src1>(ctx, args, stream);
     }
 }
+template<ggml_type type, ggml_prec precision, int J = 8>
+static bool prepare_mul_mat_q_width(ggml_backend_cuda_context & ctx) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const auto & device = ggml_cuda_info().devices[ctx.device];
+    size_t bytes = 0;
+    for (bool fallback : {false, true}) {
+        const auto config = ggml_cuda_mmq_get_config(type, J, fallback, device.cc, precision);
+        if (config.type != GGML_TYPE_COUNT) {
+            const auto required = mmq_get_nbytes_shared(config, device.cc);
+            if (required <= device.smpbo) bytes = std::max(bytes, required);
+        }
+    }
+    if (bytes) {
+        cudaFuncAttributes attributes;
+        const auto initialize = [&](const void * kernel, bool shared) {
+            const auto status = shared ? cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)) :
+                cudaFuncGetAttributes(&attributes, kernel);
+            if (status == cudaSuccess) return true;
+            GGML_LOG_ERROR("CUDA MMQ kernel preflight failed: type=%s precision=%d columns=%d: %s\n",
+                ggml_type_name(type), int(precision), J, cudaGetErrorString(status));
+            (void) cudaGetLastError();
+            return false;
+        };
+        bool ok = true;
+        if constexpr (mmq_has_config(type, J, false, precision)) {
+            ok = ok && initialize((const void *) mul_mat_q<type, J, false, precision, false>, true);
+            if constexpr (ggml_cuda_mmq_fusion_supported(type)) {
+                ok = ok && initialize((const void *) mul_mat_q<type, J, false, precision, true>, true);
+            }
+            ok = ok && initialize((const void *) mul_mat_q_stream_k_fixup<type, J, false, precision, GGML_TYPE_F32>, false);
+            ok = ok && initialize((const void *) mul_mat_q_stream_k_fixup<type, J, false, precision, GGML_TYPE_BF16>, false);
+            if constexpr (J == 128) {
+                ok = ok && initialize((const void *) mul_mat_q<type, J, false, precision, false, false, MMQ_ITER_ORDER_JIWZ>, true);
+            }
+        }
+        if constexpr (mmq_has_config(type, J, true, precision)) {
+            ok = ok && initialize((const void *) mul_mat_q<type, J, true, precision, false>, true);
+            ok = ok && initialize((const void *) mul_mat_q_stream_k_fixup<type, J, true, precision, GGML_TYPE_F32>, false);
+            ok = ok && initialize((const void *) mul_mat_q_stream_k_fixup<type, J, true, precision, GGML_TYPE_BF16>, false);
+            if constexpr (J == 128) {
+                ok = ok && initialize((const void *) mul_mat_q<type, J, true, precision, false, false, MMQ_ITER_ORDER_JIWZ>, true);
+            }
+        }
+        if (!ok) return false;
+    }
+    if constexpr (J < 128) return prepare_mul_mat_q_width<type, precision, J + 8>(ctx);
+#else
+    GGML_UNUSED(ctx);
+#endif
+    return true;
+}
+
+template<ggml_type type, ggml_prec precision>
+bool prepare_mul_mat_q(ggml_backend_cuda_context & ctx) {
+    static std::array<std::atomic<bool>, GGML_CUDA_MAX_DEVICES> ready{};
+    if (ready[ctx.device].load(std::memory_order_acquire)) return true;
+    ggml_cuda_set_device(ctx.device);
+    if (!prepare_mul_mat_q_width<type, precision>(ctx)) return false;
+    ready[ctx.device].store(true, std::memory_order_release);
+    return true;
+}
+
+#undef DECL_MMQ_CASE
+#undef DECL_MMQ_CASE_W4A4
+#define DECL_MMQ_CASE_IMPL(type, precision, qualifier) \
+    qualifier template void mul_mat_q_case<type, precision>(ggml_backend_cuda_context &, const mmq_args &, cudaStream_t); \
+    qualifier template bool prepare_mul_mat_q<type, precision>(ggml_backend_cuda_context &)
+
+#define DECL_MMQ_CASE(type) DECL_MMQ_CASE_IMPL(type, GGML_PREC_Q8, )
+#define DECL_MMQ_CASE_W4A4(type) DECL_MMQ_CASE_IMPL(type, GGML_PREC_Q4, )

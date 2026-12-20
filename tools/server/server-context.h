@@ -59,6 +59,9 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+    uint32_t stream_group_n_ctx;
+    uint64_t stream_history_n_ctx;
+    uint32_t stream_storage_n_ctx;
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
@@ -89,6 +92,9 @@ struct server_context {
     // get server metadata (read-only), can only be called after load_model()
     // not thread-safe, should only be used from the main thread
     server_context_meta get_meta() const;
+
+    // Main-thread planning only, after load_model and before starting the task loop.
+    json get_vision_memory_report() const;
 
     // note: must be set before load_model() is called
     void set_state_callback(server_state_callback_t callback);

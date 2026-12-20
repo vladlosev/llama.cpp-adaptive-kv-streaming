@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_set>
 
 #undef NDEBUG
@@ -16,6 +17,226 @@
 
 static void test(void) {
     common_params params;
+
+    {
+        common_params inherited;
+        inherited.shared_device_memory_bytes = 1536*1024*1024ULL;
+        inherited.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH};
+        inherited.cache_type_k = GGML_TYPE_Q5_1;
+        inherited.cache_type_v = GGML_TYPE_Q8_0;
+        const auto draft = common_base_params_to_speculative(inherited);
+        assert(draft.cache_type_k == inherited.cache_type_k);
+        assert(draft.cache_type_v == inherited.cache_type_v);
+        const ggml_type types[] = {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0,
+            GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_IQ4_NL};
+        for (auto mode : {COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH}) {
+            inherited.speculative.types = {mode};
+            for (auto key : types) for (auto value : types) {
+                inherited.cache_type_k = key;
+                inherited.cache_type_v = value;
+                assert(!common_streamed_kv_config_error(inherited));
+                const auto configured = common_base_params_to_speculative(inherited);
+                assert(configured.cache_type_k == key && configured.cache_type_v == value);
+            }
+            for (bool key : {false, true}) {
+                auto explicit_draft = inherited;
+                explicit_draft.speculative.draft.cache_type_k_explicit = key;
+                explicit_draft.speculative.draft.cache_type_v_explicit = !key;
+                assert(common_streamed_kv_config_error(explicit_draft));
+            }
+            for (auto invalid_type : {GGML_TYPE_I32, GGML_TYPE_Q8_1, GGML_TYPE_Q2_K, GGML_TYPE_COUNT}) {
+                auto invalid = inherited;
+                invalid.cache_type_k = invalid_type;
+                assert(common_streamed_kv_config_error(invalid));
+                invalid.cache_type_k = GGML_TYPE_Q8_0;
+                invalid.cache_type_v = invalid_type;
+                assert(common_streamed_kv_config_error(invalid));
+            }
+        }
+    }
+
+    {
+        common_params dflash;
+        dflash.shared_device_memory_bytes=1536*1024*1024ULL;
+        dflash.speculative.types={COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH};
+        dflash.speculative.draft.mparams.path="draft.gguf";
+        dflash.speculative.draft.n_max=7;
+        dflash.n_parallel=1; dflash.n_batch=dflash.n_ubatch=256;
+        dflash.fit_params=false; dflash.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        dflash.cache_type_k=GGML_TYPE_Q8_0; dflash.cache_type_v=GGML_TYPE_Q4_0;
+        assert(common_params_uses_streamed_dflash(dflash));
+        assert(!common_params_uses_streamed_mtp(dflash));
+        assert(!common_streamed_dflash_config_error(dflash));
+        const ggml_type cache_types[]={GGML_TYPE_F32,GGML_TYPE_F16,GGML_TYPE_BF16,GGML_TYPE_Q8_0,
+            GGML_TYPE_Q4_0,GGML_TYPE_Q4_1,GGML_TYPE_IQ4_NL,GGML_TYPE_Q5_0,GGML_TYPE_Q5_1};
+        for (auto key : cache_types) for (auto value : cache_types) {
+            auto configured=dflash;
+            configured.cache_type_k=key; configured.cache_type_v=value;
+            configured.speculative.draft.cache_type_k=value; configured.speculative.draft.cache_type_v=key;
+            assert(!common_streamed_dflash_config_error(configured));
+        }
+        for (auto limits : {std::pair{128,64}, {256,128}, {256,256}, {512,128}, {512,256},
+                {512,512}, {1024,256}, {1024,512}, {1024,1024}, {513,129}, {128,256}, {256,0}}) {
+            auto configured=dflash;
+            configured.n_batch=limits.first; configured.n_ubatch=limits.second;
+            assert(!common_streamed_dflash_config_error(configured));
+        }
+        for (int change=0; change<5; ++change) {
+            auto invalid=dflash;
+            switch (change) {
+                case 0: invalid.n_batch=0; break;
+                case 1: invalid.n_ubatch=-1; break;
+                case 2: invalid.cache_type_k=GGML_TYPE_I32; break;
+                case 3: invalid.speculative.draft.cache_type_v=GGML_TYPE_Q2_K; break;
+                case 4: invalid.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED; break;
+            }
+            assert(common_streamed_dflash_config_error(invalid));
+        }
+        auto image=dflash;
+        image.mmproj.path="vision.gguf";
+        assert(!common_streamed_dflash_config_error(image));
+        assert(common_base_params_to_speculative(image).mmproj.path==image.mmproj.path);
+        assert(common_context_params_to_llama(dflash).n_rs_seq == 7);
+        assert(common_kv_stream_auxiliary_layers(dflash,1) == 0);
+        const auto draft=common_base_params_to_speculative(dflash);
+        assert(draft.cache_type_k == dflash.cache_type_k && draft.cache_type_v == dflash.cache_type_v);
+        assert(!draft.shared_device_memory_bytes && !draft.kv_stream_pool_bytes && !draft.kv_stream_auxiliary_layers);
+        for (int change=0;change<7;++change) {
+            auto invalid=dflash;
+            switch (change) {
+                case 0: invalid.n_parallel=int32_t(llama_max_parallel_sequences()+1); break;
+                case 1: invalid.speculative.draft.n_max=8; break;
+                case 2: invalid.kv_stream_auxiliary_layers=1; break;
+                case 3: invalid.fit_params=true; break;
+                case 4: invalid.mmproj.path="vision.gguf"; invalid.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V); break;
+                case 5: invalid.n_ubatch=4; break;
+                case 6: invalid.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP); break;
+            }
+            assert(common_streamed_dflash_config_error(invalid));
+        }
+    }
+
+    {
+        common_params automatic;
+        automatic.shared_device_memory_bytes = 2240*1024*1024ULL;
+        automatic.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
+        automatic.speculative.draft.n_max = 3;
+        automatic.cache_type_k = GGML_TYPE_Q8_0;
+        automatic.cache_type_v = GGML_TYPE_Q4_0;
+        assert(common_params_uses_streamed_mtp(automatic));
+        assert(common_kv_stream_auxiliary_layers(automatic, 1) == 1);
+        assert(common_kv_stream_auxiliary_layers(automatic, 3) == 3);
+        assert(automatic.kv_stream_auxiliary_layers == 0);
+        const auto automatic_draft = common_base_params_to_speculative(automatic);
+        assert(automatic_draft.cache_type_k == GGML_TYPE_Q8_0);
+        assert(automatic_draft.cache_type_v == GGML_TYPE_Q4_0);
+        assert(automatic_draft.kv_stream_auxiliary_layers == 0);
+        assert(automatic_draft.kv_stream_pool_bytes == 0);
+        assert(automatic_draft.shared_device_memory_bytes == 0);
+        automatic.kv_stream_pool_bytes = automatic.shared_device_memory_bytes;
+        automatic.shared_device_memory_bytes = 0;
+        assert(common_kv_stream_auxiliary_layers(automatic, 3) == 3);
+        automatic.kv_stream_auxiliary_layers = 1;
+        assert(common_kv_stream_auxiliary_layers(automatic, 1) == 1);
+        auto rejects = [](const common_params & params, int32_t count, const std::string & message) {
+            try {
+                common_kv_stream_auxiliary_layers(params, count);
+            } catch (const std::invalid_argument & error) {
+                return std::string(error.what()).find(message) != std::string::npos;
+            }
+            return false;
+        };
+        assert(rejects(automatic, 3, "does not match"));
+        automatic.kv_stream_auxiliary_layers = 0;
+        assert(rejects(automatic, 0, "no MTP"));
+        assert(rejects(automatic, -1, "no MTP"));
+        automatic.speculative.draft.mparams.path = "standalone.gguf";
+        assert(rejects(automatic, 1, "embedded"));
+        assert(common_kv_stream_auxiliary_layers(automatic, 0, true) == 0);
+        assert(common_kv_stream_auxiliary_layers(automatic, 4, true) == 0);
+        automatic.kv_stream_auxiliary_layers = 4;
+        bool shared_rejected=false;
+        try { common_kv_stream_auxiliary_layers(automatic, 4, true); }
+        catch (const std::invalid_argument &) { shared_rejected=true; }
+        assert(shared_rejected);
+        automatic.kv_stream_auxiliary_layers = 0;
+        automatic.speculative.draft.mparams.path.clear();
+        shared_rejected=false;
+        try { common_kv_stream_auxiliary_layers(automatic, 0, true); }
+        catch (const std::invalid_argument &) { shared_rejected=true; }
+        assert(shared_rejected);
+        automatic.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3);
+        assert(rejects(automatic, 1, "only draft-mtp"));
+        automatic.speculative.types = {COMMON_SPECULATIVE_TYPE_NONE};
+        assert(!common_params_uses_streamed_mtp(automatic));
+        assert(common_kv_stream_auxiliary_layers(automatic, 3) == 0);
+        automatic.kv_stream_auxiliary_layers = 1;
+        assert(rejects(automatic, 1, "requires"));
+        automatic.kv_stream_auxiliary_layers = 0;
+        automatic.kv_stream_pool_bytes = 0;
+        automatic.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
+        assert(!common_params_uses_streamed_mtp(automatic));
+        assert(common_kv_stream_auxiliary_layers(automatic, 3) == 0);
+    }
+
+    {
+        common_params shared;
+        shared.shared_device_memory_bytes=1024u*1024u*1024u;
+        shared.speculative.types={COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
+        shared.speculative.draft.mparams.path="assistant.gguf";
+        shared.n_parallel=1; shared.n_batch=shared.n_ubatch=256;
+        for (int32_t depth=1;depth<=3;++depth) {
+            shared.speculative.draft.n_max=depth;
+            assert(common_kv_stream_verify_max(shared,true) == uint32_t(depth+1));
+            assert(common_kv_stream_verify_max(shared,false) == 0);
+        }
+        auto rejects=[](const common_params & params) {
+            try { (void)common_kv_stream_verify_max(params,true); }
+            catch (const std::invalid_argument &) { return true; }
+            return false;
+        };
+        for (int32_t depth : {-1,0,4,INT32_MAX}) {
+            auto invalid=shared; invalid.speculative.draft.n_max=depth;
+            assert(rejects(invalid));
+        }
+        auto invalid=shared; invalid.n_parallel=2;
+        assert(rejects(invalid));
+        auto grouped=shared;grouped.n_parallel=2;grouped.kv_unified=true;
+        for (int32_t depth=1;depth<=3;++depth) {
+            grouped.speculative.draft.n_max=depth;
+            bool accepted=false;
+            try {accepted=common_kv_stream_verify_max(grouped,true)==uint32_t(depth+1);}
+            catch (const std::invalid_argument &) {}
+            assert(accepted && "two-slot unified arena MTP retains per-sequence verification width");
+        }
+        auto invalid_group=grouped;invalid_group.n_parallel=int32_t(llama_max_parallel_sequences()+1);assert(rejects(invalid_group));
+        invalid_group=grouped;invalid_group.kv_unified=false;assert(rejects(invalid_group));
+        invalid_group=grouped;invalid_group.shared_device_memory_bytes=0;invalid_group.kv_stream_pool_bytes=1024;
+        assert(rejects(invalid_group));
+        invalid_group=grouped;invalid_group.n_ubatch=3;assert(rejects(invalid_group));
+        invalid=shared; invalid.n_batch=3; invalid.n_ubatch=0;
+        assert(rejects(invalid));
+        invalid=shared; invalid.n_batch=4; invalid.n_ubatch=3;
+        assert(rejects(invalid));
+        invalid=shared; invalid.speculative.draft.mparams.path.clear();
+        assert(rejects(invalid));
+        invalid=shared; invalid.n_batch=0;
+        assert(rejects(invalid));
+        invalid=shared; invalid.n_ubatch=-1;
+        assert(rejects(invalid));
+        invalid=shared; invalid.speculative.draft.cache_type_k_explicit=true;
+        assert(rejects(invalid));
+        invalid=shared; invalid.speculative.draft.cache_type_v_explicit=true;
+        assert(rejects(invalid));
+        shared.n_batch=4; shared.n_ubatch=0;
+        assert(common_kv_stream_verify_max(shared,true) == 4);
+        shared.shared_device_memory_bytes=0;
+        assert(common_kv_stream_verify_max(shared,true) == 0);
+        bool missing_model=false;
+        try {(void)common_context_params_to_llama(shared,nullptr);}
+        catch (const std::invalid_argument &) {missing_model=true;}
+        assert(missing_model);
+    }
 
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,
                                    int32_t total, int32_t per_seq) {
@@ -116,6 +337,26 @@ static void test(void) {
             assert(!draft.moe_cache_fit); // the MoE cache is only used by the target context
         }
     }
+    {
+        common_params target;
+        target.shared_device_memory_bytes = 4096*1024*1024ULL;
+        target.kv_stream_auxiliary_layers = 1;
+        target.cache_type_k = GGML_TYPE_Q8_0;
+        target.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
+        target.speculative.draft.n_max = 3;
+        assert(common_context_params_to_llama(target).n_rs_seq == 3);
+        target.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3};
+        assert(common_context_params_to_llama(target).n_rs_seq == 0);
+        target.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
+        target.cache_type_v = GGML_TYPE_Q4_0;
+        const auto draft = common_base_params_to_speculative(target);
+        assert(draft.kv_stream_auxiliary_layers == 0);
+        assert(draft.kv_stream_pool_bytes == 0);
+        assert(draft.shared_device_memory_bytes == 0);
+        assert(draft.cache_type_k == GGML_TYPE_Q8_0);
+        assert(draft.cache_type_v == GGML_TYPE_Q4_0);
+    }
+
 
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");
     for (int ex = 0; ex < LLAMA_EXAMPLE_COUNT; ex++) {
@@ -187,6 +428,185 @@ static void test(void) {
     };
 
     std::vector<std::string> argv;
+
+    {
+        for (const auto & mode : {"draft-mtp", "draft-dflash", "ngram-map-k4v,draft-dflash"}) {
+            std::vector<std::string> base = {"binary_name", "--kv-stream-arena-mib", "2240", "--spec-type", mode,
+                "--fit", "off", "--parallel", "1", "--flash-attn", "on", "--cache-type-k", "q5_1", "--cache-type-v", "q8_0"};
+            const bool mixed = std::string(mode) == "ngram-map-k4v,draft-dflash";
+            if (mixed) {
+                base.insert(base.end(), {"--spec-ngram-map-k4v-size-m", "7", "--spec-draft-n-max", "3"});
+            }
+            for (const auto & option : {"--spec-draft-type-k", "-ctkd", "--cache-type-k-draft",
+                    "--spec-draft-type-v", "-ctvd", "--cache-type-v-draft"}) for (bool before : {false, true}) {
+                auto overridden = base;
+                const std::vector<std::string> override = {option, "q5_1"};
+                overridden.insert(before ? overridden.begin()+1 : overridden.end(), override.begin(), override.end());
+                common_params rejected;
+                assert(!common_params_parse(overridden.size(), list_str_to_char(overridden).data(), rejected, LLAMA_EXAMPLE_SERVER));
+            }
+            common_params automatic;
+            assert(common_params_parse(base.size(), list_str_to_char(base).data(), automatic, LLAMA_EXAMPLE_SERVER));
+            const auto draft = common_base_params_to_speculative(automatic);
+            assert(draft.cache_type_k == GGML_TYPE_Q5_1 && draft.cache_type_v == GGML_TYPE_Q8_0);
+            if (mixed) {
+                assert(common_context_params_to_llama(automatic).n_rs_seq == 7);
+                assert(draft.n_outputs_max == 4);
+            }
+#ifndef _WIN32
+            for (const auto & name : {"LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K", "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"}) {
+                const std::string saved = common_get_env(name);
+                common_set_env(name, "q5_1");
+                common_params rejected;
+                assert(!common_params_parse(base.size(), list_str_to_char(base).data(), rejected, LLAMA_EXAMPLE_SERVER));
+                common_set_env(name, saved);
+            }
+#endif
+        }
+        {
+            common_params report;
+            std::vector<std::string> options={"binary_name","--vision-memory-report"};
+            assert(!report.vision_memory_report);
+            assert(common_params_parse(options.size(),list_str_to_char(options).data(),report,LLAMA_EXAMPLE_SERVER));
+            assert(report.vision_memory_report);
+        }
+        argv = {"binary_name", "--spec-type", "draft-mtp", "-ctkd", "q5_1", "-ctvd", "q4_1"};
+        common_params native;
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), native, LLAMA_EXAMPLE_SERVER));
+        const auto draft = common_base_params_to_speculative(native);
+        assert(draft.cache_type_k == GGML_TYPE_Q5_1 && draft.cache_type_v == GGML_TYPE_Q4_1);
+    }
+
+    {
+        common_params shared;
+        argv = {"binary_name","--shared-device-memory-mib","4096"};
+        assert(common_params_parse(argv.size(),list_str_to_char(argv).data(),shared,LLAMA_EXAMPLE_SERVER));
+        assert(shared.shared_device_memory_bytes == size_t(4096)*1024*1024);
+        assert(shared.kv_stream_pool_bytes == 0);
+
+        common_params alias;
+        argv = {"binary_name","--kv-stream-arena-mib","3072"};
+        assert(common_params_parse(argv.size(),list_str_to_char(argv).data(),alias,LLAMA_EXAMPLE_SERVER));
+        assert(alias.shared_device_memory_bytes == size_t(3072)*1024*1024);
+        assert(alias.kv_stream_pool_bytes == 0);
+        common_params mtp;
+        argv = {"binary_name","--shared-device-memory-mib","4096",
+            "--kv-stream-auxiliary-layers","1"};
+        assert(common_params_parse(argv.size(),list_str_to_char(argv).data(),mtp,LLAMA_EXAMPLE_SERVER));
+        assert(mtp.kv_stream_auxiliary_layers == 1);
+        common_params rollback;
+        argv = {"binary_name","--shared-device-memory-mib","4096",
+            "--kv-stream-auxiliary-layers","1","--spec-type","draft-mtp",
+            "--spec-draft-n-max","3"};
+        assert(common_params_parse(argv.size(),list_str_to_char(argv).data(),rollback,LLAMA_EXAMPLE_SERVER));
+        assert(common_context_params_to_llama(rollback).n_rs_seq == 3);
+        assert(!llama_context_default_params().recurrent_rollback_ram);
+        assert(!common_context_params_to_llama(rollback).recurrent_rollback_ram);
+        {
+            auto ram_argv=argv;
+            ram_argv.insert(ram_argv.end(),{"--recurrent-rollback","ram"});
+            common_params ram;
+            assert(common_params_parse(ram_argv.size(),list_str_to_char(ram_argv).data(),ram,LLAMA_EXAMPLE_SERVER));
+            assert(common_context_params_to_llama(ram).n_rs_seq == 3);
+            assert(common_context_params_to_llama(ram).recurrent_rollback_ram);
+            assert(common_base_params_to_speculative(ram).recurrent_rollback==COMMON_RECURRENT_ROLLBACK_VRAM);
+        }
+        for (const auto & mode : {"ram","vram","compact"}) {
+            auto mode_argv=argv;mode_argv.insert(mode_argv.end(),{"--recurrent-rollback",mode});
+            common_params selected;
+            assert(common_params_parse(mode_argv.size(),list_str_to_char(mode_argv).data(),selected,LLAMA_EXAMPLE_SERVER));
+            const auto target=common_context_params_to_llama(selected);
+            assert(target.recurrent_rollback_ram==(std::string(mode)=="ram"));
+            assert(target.recurrent_rollback_compact==(std::string(mode)=="compact"));
+            assert(!target.recurrent_rollback_auto);
+            const auto draft=common_context_params_to_llama(common_base_params_to_speculative(selected));
+            assert(!draft.recurrent_rollback_ram && !draft.recurrent_rollback_compact && !draft.recurrent_rollback_auto);
+        }
+        for (const auto & mode : {"auto","native","","RAM"}) {
+            auto invalid=argv;invalid.insert(invalid.end(),{"--recurrent-rollback",mode});common_params selected;
+            assert(!common_params_parse(invalid.size(),list_str_to_char(invalid).data(),selected,LLAMA_EXAMPLE_SERVER));
+        }
+        {
+            auto reset=argv;reset.insert(reset.end(),{"--recurrent-rollback","compact","--recurrent-rollback","vram"});
+            common_params selected;
+            assert(common_params_parse(reset.size(),list_str_to_char(reset).data(),selected,LLAMA_EXAMPLE_SERVER));
+            const auto target=common_context_params_to_llama(selected);
+            assert(!target.recurrent_rollback_ram && !target.recurrent_rollback_compact && !target.recurrent_rollback_auto);
+        }
+        argv.push_back("--no-kv-stream-rs-rollback");
+        common_params full_checkpoint;
+        assert(common_params_parse(argv.size(),list_str_to_char(argv).data(),full_checkpoint,LLAMA_EXAMPLE_SERVER));
+        assert(common_context_params_to_llama(full_checkpoint).n_rs_seq == 0);
+        common_params automatic_mtp;
+        argv = {"binary_name","--kv-stream-arena-mib","2240",
+            "--spec-type","draft-mtp","--spec-draft-n-max","3"};
+        assert(common_params_parse(argv.size(),list_str_to_char(argv).data(),automatic_mtp,LLAMA_EXAMPLE_SERVER));
+        assert(automatic_mtp.kv_stream_auxiliary_layers == 0);
+        assert(common_kv_stream_auxiliary_layers(automatic_mtp,1) == 1);
+        assert(common_context_params_to_llama(automatic_mtp).n_rs_seq == 3);
+        argv.push_back("--no-kv-stream-rs-rollback");
+        common_params automatic_full_checkpoint;
+        assert(common_params_parse(argv.size(),list_str_to_char(argv).data(),automatic_full_checkpoint,LLAMA_EXAMPLE_SERVER));
+        assert(common_context_params_to_llama(automatic_full_checkpoint).n_rs_seq == 0);
+        common_params multiple_heads;
+        argv = {"binary_name","--kv-stream-arena-mib","2240",
+            "--kv-stream-auxiliary-layers","3","--spec-type","draft-mtp"};
+        assert(common_params_parse(argv.size(),list_str_to_char(argv).data(),multiple_heads,LLAMA_EXAMPLE_SERVER));
+        assert(common_kv_stream_auxiliary_layers(multiple_heads,3) == 3);
+        for (const std::vector<std::string> & invalid_rollback : {
+                std::vector<std::string>{"binary_name","--shared-device-memory-mib","4096",
+                    "--kv-stream-auxiliary-layers","1","--spec-type","draft-mtp",
+                    "--spec-draft-n-max","4"},
+                std::vector<std::string>{"binary_name","--kv-stream-arena-mib","2240",
+                    "--spec-type","draft-mtp","--spec-draft-n-max","4"},
+                std::vector<std::string>{"binary_name","--spec-type","draft-mtp",
+                    "--no-kv-stream-rs-rollback"}}) {
+            common_params rejected;
+            argv = invalid_rollback;
+            assert(!common_params_parse(argv.size(),list_str_to_char(argv).data(),rejected,LLAMA_EXAMPLE_SERVER));
+        }
+        for (const std::vector<std::string> & invalid_aux : {
+                std::vector<std::string>{"binary_name","--kv-stream-auxiliary-layers","1"},
+                std::vector<std::string>{"binary_name","--shared-device-memory-mib","4096",
+                    "--kv-stream-auxiliary-layers","-1"}}) {
+            common_params rejected;
+            argv = invalid_aux;
+            assert(!common_params_parse(argv.size(),list_str_to_char(argv).data(),rejected,LLAMA_EXAMPLE_SERVER));
+        }
+
+
+        common_params legacy;
+        argv = {"binary_name","--kv-stream-pool-mib","64"};
+        assert(common_params_parse(argv.size(),list_str_to_char(argv).data(),legacy,LLAMA_EXAMPLE_SERVER));
+        assert(legacy.kv_stream_pool_bytes == size_t(64)*1024*1024);
+        assert(legacy.shared_device_memory_bytes == 0);
+
+        for (const std::vector<std::string> & conflicting : {
+                std::vector<std::string>{"binary_name","--kv-stream-pool-mib","64",
+                    "--shared-device-memory-mib","3072"},
+                std::vector<std::string>{"binary_name","--kv-stream-arena-mib","3072",
+                    "--kv-stream-pool-mib","64"}}) {
+            common_params rejected;
+            argv = conflicting;
+            assert(!common_params_parse(
+                argv.size(),list_str_to_char(argv).data(),rejected,LLAMA_EXAMPLE_SERVER));
+            assert(rejected.kv_stream_pool_bytes == 0);
+            assert(rejected.shared_device_memory_bytes == 0);
+        }
+
+        common_params disabled;
+        argv = {"binary_name","--kv-stream-pool-mib","0",
+            "--shared-device-memory-mib","0"};
+        assert(common_params_parse(
+            argv.size(),list_str_to_char(argv).data(),disabled,LLAMA_EXAMPLE_SERVER));
+        assert(disabled.kv_stream_pool_bytes == 0);
+        assert(disabled.shared_device_memory_bytes == 0);
+
+        common_params invalid;
+        argv = {"binary_name","--shared-device-memory-mib","-1"};
+        assert(!common_params_parse(
+            argv.size(),list_str_to_char(argv).data(),invalid,LLAMA_EXAMPLE_SERVER));
+    }
 
     printf("test-arg-parser: test invalid usage\n\n");
 

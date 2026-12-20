@@ -30,7 +30,8 @@ if (GGML_FATAL_WARNINGS)
         list(APPEND C_FLAGS   -Werror)
         list(APPEND CXX_FLAGS -Werror)
     elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-        add_compile_options(/WX)
+        add_compile_options("$<$<COMPILE_LANGUAGE:C>:/WX>"
+                            "$<$<COMPILE_LANGUAGE:CXX>:/WX>")
     endif()
 endif()
 
@@ -194,6 +195,24 @@ add_library(ggml-base
             ggml.cpp
             ggml-alloc.c
             ggml-backend.cpp
+            ggml-backend-execution.cpp
+            ggml-backend-execution.h
+            ggml-backend-memory.cpp
+            ggml-backend-memory.h
+            ggml-kv-stream.cpp
+            ggml-kv-stream.h
+            ggml-kv-stream-pages.cpp
+            ggml-kv-stream-pages.h
+            ggml-kv-stream-page-descriptor.h
+            ggml-kv-stream-page-device.h
+            ggml-kv-stream-reference.cpp
+            ggml-kv-stream-reference.h
+            ggml-kv-stream-partial.cpp
+            ggml-kv-stream-partial.h
+            ggml-kv-stream-device.cpp
+            ggml-kv-stream-device.h
+            ggml-kv-stream-copy.h
+            ggml-kv-stream-registered-copy.h
             ggml-backend-meta.cpp
             ggml-opt.cpp
             ggml-threading.cpp

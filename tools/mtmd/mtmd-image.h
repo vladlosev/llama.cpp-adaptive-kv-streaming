@@ -145,6 +145,15 @@ struct mtmd_image_preprocessor_dyn_size : mtmd_image_preprocessor {
     virtual mtmd_image_size target_size(const mtmd_image_size & original_size) const { return get_target_size(hparams, original_size); }
 };
 
+struct mtmd_image_preprocessor_gemma4 : mtmd_image_preprocessor_dyn_size {
+    mtmd_image_preprocessor_gemma4(const mtmd_model * model) : mtmd_image_preprocessor_dyn_size(model) {}
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    static mtmd_image_size target_size(const mtmd_hparams & hparams, const mtmd_image_size & original_size);
+    mtmd_image_size target_size(const mtmd_image_size & original_size) const override {
+        return target_size(hparams, original_size);
+    }
+};
+
 // Kimi-K2.5 / K3.1 navit_resize_image: scale down to the patch limits, then pad bottom-right with black to a multiple of patch_size*n_merge
 struct mtmd_image_preprocessor_kimik25 : mtmd_image_preprocessor {
     mtmd_image_preprocessor_kimik25(const mtmd_model * model) : mtmd_image_preprocessor(model) {}

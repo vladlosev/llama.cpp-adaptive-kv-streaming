@@ -10,6 +10,7 @@
 
 #include <array>
 #include <list>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -373,6 +374,8 @@ struct common_params_speculative_draft {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    bool cache_type_k_explicit = false;
+    bool cache_type_v_explicit = false;
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -450,6 +453,13 @@ struct common_params_diffusion {
 
     float   cfg_scale     = 0;        // classifier-free guidance scale
     bool    add_gumbel_noise = false; // add gumbel noise to the logits if temp > 0.0
+};
+
+enum common_recurrent_rollback_mode {
+    COMMON_RECURRENT_ROLLBACK_UNSPECIFIED,
+    COMMON_RECURRENT_ROLLBACK_RAM,
+    COMMON_RECURRENT_ROLLBACK_VRAM,
+    COMMON_RECURRENT_ROLLBACK_COMPACT,
 };
 
 // reasoning API response format (not to be confused as chat template's reasoning format)
@@ -614,6 +624,11 @@ struct common_params {
     bool verbose_prompt    = false; // print prompt tokens before generation
     bool display_prompt    = true;  // print prompt before generation
     bool no_kv_offload     = false; // disable KV offloading
+    size_t kv_stream_pool_bytes = 0; // experimental serial CUDA consumer
+    size_t shared_device_memory_bytes = 0; // exact shared device-local phase budget; mutually exclusive with kv_stream_pool_bytes
+    uint32_t kv_stream_auxiliary_layers = 0; // optional legacy assertion; context count comes from model metadata
+    bool no_kv_stream_rs_rollback = false; // retain full checkpoints for attached MTP
+    common_recurrent_rollback_mode recurrent_rollback = COMMON_RECURRENT_ROLLBACK_UNSPECIFIED;
     bool warmup            = true;  // warmup run
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
@@ -651,6 +666,7 @@ struct common_params {
     int image_min_tokens = -1;
     int image_max_tokens = -1;
     int mtmd_batch_max_tokens = 1024;
+    bool vision_memory_report = false;
 
     // for video input
     float       video_fps                   = 4.0f;
@@ -1064,6 +1080,7 @@ struct common_init_result {
     std::vector<llama_adapter_lora_ptr> & lora();
 
 private:
+    friend std::unique_ptr<common_init_result> common_init_from_params(common_params &, bool);
     struct impl;
     std::unique_ptr<impl> pimpl;
 };
@@ -1072,8 +1089,26 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
+// Detect intent before model metadata is available; this does not establish backend support.
+bool common_params_uses_streamed_mtp(const common_params & params);
+bool common_params_uses_streamed_dflash(const common_params & params);
+// Adaptive speculation inherits target cache types and rejects explicit draft overrides.
+const char * common_streamed_kv_config_error(const common_params & params);
+// Configuration checks precede model-specific geometry and compiled-path qualification.
+const char * common_streamed_dflash_config_error(const common_params & params);
+// Resolve target verification even when draft params no longer carry the target arena flags.
+const char * common_streamed_dflash_verification_error(const common_params & params, uint32_t & depth);
+// Resolve the count before context allocation; reject missing metadata and conflicting legacy values.
+uint32_t common_kv_stream_auxiliary_layers(const common_params & params, int32_t model_nextn_layers,
+        bool shares_target_kv = false);
+// Shared-target assistants require verification queries but no recurrent snapshot allocation.
+uint32_t common_kv_stream_verify_max(const common_params & params, bool shares_target_kv);
+
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
+// Resolve loaded-model MTP metadata before deferred group contexts allocate any payload.
+struct llama_context_params common_context_params_to_llama(const common_params & params,const llama_model * model);
+void common_init_sampler_from_model(const llama_model * model, common_params_sampling & params);
 
 // --moe-cache-fit: pick the MoE cache params that the user did not set (experts in the CPU, cache size, load mode, threads, ubatch)
 // from the free memory and the CPUs, no-op if params.moe_cache_fit is false
@@ -1390,6 +1425,7 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
+struct llama_context_group_checkpoint;
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1401,6 +1437,7 @@ struct common_prompt_checkpoint {
 
     common_state_data data_tgt;
     common_state_data data_dft;
+    std::shared_ptr<llama_context_group_checkpoint> streamed;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)

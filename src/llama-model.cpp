@@ -785,8 +785,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
             const int64_t head_k_dim = hparams.ssm_d_state;
             const int64_t head_v_dim = hparams.ssm_d_state;
-            const int64_t n_k_heads  = hparams.ssm_n_group;
-            const int64_t n_v_heads  = hparams.ssm_dt_rank;
+            const uint32_t n_k_heads = hparams.ssm_n_group;
+            const uint32_t n_v_heads = hparams.ssm_dt_rank;
             const int64_t key_dim    = head_k_dim * n_k_heads;
             const int64_t value_dim  = head_v_dim * n_v_heads;
 
@@ -804,7 +804,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     return {{key_dim * (hparams.ssm_d_conv - 1), 2}, {value_dim * (hparams.ssm_d_conv - 1), 1}};
                 }
             } else {
-                const int64_t head_ratio = n_v_heads / n_k_heads;
+                if (n_k_heads == 0 || n_v_heads / n_k_heads > UINT32_MAX - 2) {
+                    throw std::runtime_error("invalid recurrent head ratio for tensor splitting");
+                }
+                const uint32_t head_ratio = n_v_heads / n_k_heads;
                 if (std::regex_match(tensor_name, pattern_qkv_gate_weight)) {
                     GGML_ASSERT(tensor->ne[axis] == 2*key_dim + 2*value_dim);
                     return {{key_dim, 2 + 2*head_ratio}};
@@ -3095,6 +3098,24 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 }
 
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    const bool selected_mtp = params.defer_full_cache && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_QWEN35 &&
+        hparams.n_layer_nextn == 1 && cparams.n_seq_max > 1 && cparams.n_seq_max <= LLAMA_MAX_SEQ && params.shared_device_memory_bytes &&
+        !cparams.shared_device_memory_bytes && !cparams.n_rs_seq;
+    const bool selected_dflash = params.defer_full_cache && params.defer_bounded_cache && arch == LLM_ARCH_DFLASH &&
+        params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.n_seq_max > 1 && cparams.n_seq_max <= LLAMA_MAX_SEQ && params.shared_device_memory_bytes &&
+        !cparams.shared_device_memory_bytes && !cparams.n_rs_seq && hparams.n_swa && hparams.dflash_selector_rank;
+    if (!params.kv_stream_selected_sequences.empty() &&
+            ((!params.measure_only && !params.defer_full_cache) || !cparams.kv_unified ||
+             (cparams.n_rs_seq && !(params.defer_full_cache && arch == LLM_ARCH_QWEN35 && cparams.n_rs_seq <= 7)) || params.mem_other ||
+             (params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT && !selected_mtp) ||
+             (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_GEMMA4 && !selected_dflash) ||
+             !llama_memory_selected_sequences_valid(params, cparams.n_seq_max)))
+        throw std::runtime_error("selected memory factory is restricted to target measurement until group execution is bound");
+
+    if (params.defer_full_cache && (params.measure_only || params.kv_stream_selected_sequences.empty() ||
+            !params.shared_device_memory_bytes || params.kv_stream_pool_bytes))
+        throw std::runtime_error("deferred group execution requires selected targets and one phase arena");
+
     if (llm_arch_is_recurrent(arch)) {
         return new llama_memory_recurrent(
                 *this,
@@ -3172,14 +3193,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         /* attn_swa_type     */ hparams.swa_type,
         /* recurrent_type_k  */ GGML_TYPE_F32,
         /* recurrent_type_v  */ GGML_TYPE_F32,
-        /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+        /* recurrent_kv_size */ params.kv_stream_selected_sequences.empty() ?
+            std::max(uint32_t(1), cparams.n_seq_max) : uint32_t(params.kv_stream_selected_sequences.size()),
         /* n_seq_max         */ cparams.n_seq_max,
         /* n_rs_seq          */ cparams.n_rs_seq,
         /* rs_replay         */ cparams.rs_replay,
         /* offload           */ cparams.offload_kqv,
         /* unified           */ cparams.kv_unified,
         /* filter_attn       */ std::move(layers.attn),
-        /* filter_recr       */ std::move(layers.recr));
+        /* filter_recr       */ std::move(layers.recr),
+        /* streaming         */ (params.kv_stream_pool_bytes || params.shared_device_memory_bytes || params.measure_only) ? &params : nullptr);
 }
 
 llama_model::memory_layers llama_model::get_memory_layers(const llama_memory_params & /*params*/, const llama_cparams & /*cparams*/) const {
@@ -3187,6 +3210,24 @@ llama_model::memory_layers llama_model::get_memory_layers(const llama_memory_par
 }
 
 llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & params, const llama_cparams & cparams, const memory_layers & layers) const {
+    const bool selected_mtp = params.defer_full_cache && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_QWEN35 &&
+        hparams.n_layer_nextn == 1 && cparams.n_seq_max > 1 && cparams.n_seq_max <= LLAMA_MAX_SEQ && params.shared_device_memory_bytes &&
+        !cparams.shared_device_memory_bytes && !cparams.n_rs_seq;
+    const bool selected_dflash = params.defer_full_cache && params.defer_bounded_cache && arch == LLM_ARCH_DFLASH &&
+        params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.n_seq_max > 1 && cparams.n_seq_max <= LLAMA_MAX_SEQ && params.shared_device_memory_bytes &&
+        !cparams.shared_device_memory_bytes && !cparams.n_rs_seq && hparams.n_swa && hparams.dflash_selector_rank;
+    if (!params.kv_stream_selected_sequences.empty() &&
+            ((!params.measure_only && !params.defer_full_cache) || !cparams.kv_unified ||
+             (cparams.n_rs_seq && !(params.defer_full_cache && arch == LLM_ARCH_QWEN35 && cparams.n_rs_seq <= 7)) || params.mem_other ||
+             (params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT && !selected_mtp) ||
+             (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_GEMMA4 && !selected_dflash) ||
+             !llama_memory_selected_sequences_valid(params, cparams.n_seq_max)))
+        throw std::runtime_error("selected memory factory is restricted to target measurement until group execution is bound");
+
+    if (params.defer_full_cache && (params.measure_only || params.kv_stream_selected_sequences.empty() ||
+            !params.shared_device_memory_bytes || params.kv_stream_pool_bytes))
+        throw std::runtime_error("deferred group execution requires selected targets and one phase arena");
+
     llama_kv_cache::layer_filter_cb filter = layers.attn;
 
     // don't filter when n_layer_nextn is repurposed for a router layer the trunk attends
@@ -3217,7 +3258,8 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                 layers.share ? llama_get_memory(cparams.ctx_other) : nullptr,
                 filter,
                 layers.reuse,
-                layers.share);
+                layers.share,
+                (params.bounded_cache_lease || params.kv_stream_pool_bytes || params.shared_device_memory_bytes || params.measure_only) ? &params : nullptr);
     }
 
     GGML_ASSERT(!hparams.is_swa_any());
@@ -3238,7 +3280,9 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
             nullptr,
             filter,
             nullptr,
-            nullptr);
+            nullptr,
+            "",
+            (params.mtp_host_cache || selected_mtp) ? &params : nullptr);
 }
 
 llama_model::memory_layers llama_model::get_memory_layers_trunk() const {

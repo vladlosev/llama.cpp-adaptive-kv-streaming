@@ -29,6 +29,14 @@ set(MTMD_CORE_SOURCES
     mtmd-impl.h
     mtmd-model.h
     mtmd-graph.h
+    mtmd-embeddings.cpp
+    mtmd-embeddings.h
+    mtmd-session.cpp
+    mtmd-session.h
+    mtmd-workspace.cpp
+    mtmd-workspace.h
+    mtmd-projector-storage.cpp
+    mtmd-projector-storage.h
 )
 
 if (MTMD_VIDEO)

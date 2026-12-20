@@ -52,6 +52,27 @@ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
 
+// Declare serial prediction rows independently of target verification; zero keeps legacy sizing.
+LLAMA_API llama_context * llama_init_from_model(llama_model * model, llama_context_params params,
+        uint32_t serial_prediction_rows);
+LLAMA_API llama_context * llama_init_from_model(llama_model * model, llama_context_params params,
+        uint32_t serial_prediction_rows, bool serial_image_inputs);
+
+// Serial text consumers may read only outputs from the matching successful target invocation.
+LLAMA_API bool llama_serial_features_match(llama_context * ctx,const llama_batch_ext * batch,
+        const int32_t * layers = nullptr,uint32_t count = 0);
+
+// Announce the next serial cache consumer. Unsupported pairings keep their normal demand path.
+LLAMA_API bool llama_kv_stream_schedule_next(llama_context * producer, llama_context * consumer, uint32_t future_tokens);
+// Sampling can reveal an earlier final use than the predeclared maximum draft count.
+LLAMA_API bool llama_kv_stream_finish_access(llama_context * producer);
+
+// Check roles, frozen geometry and existing sampler bindings without initializing or changing them.
+LLAMA_API bool llama_mtp_rebind_compatible(const llama_context * old_target,const llama_context * old_draft,
+        const llama_context * target,const llama_context * draft,llama_sampler * const * samplers,size_t count);
+LLAMA_API bool llama_speculative_rebind_compatible(const llama_context * old_target,const llama_context * old_draft,
+        const llama_context * target,const llama_context * draft,llama_sampler * const * samplers,size_t count);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
@@ -209,6 +230,12 @@ LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int
 
 // max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
 LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
+
+// Private input seam: image embeddings and shifted target hidden rows stay distinct.
+LLAMA_API int llama_decode_mtp_embeddings(struct llama_context * ctx, const llama_batch & batch,
+    const float * hidden, size_t elements);
+LLAMA_API int llama_decode_mtp_embeddings(struct llama_context * ctx, const llama_batch_ext & batch,
+    const float * hidden, size_t elements);
 
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers

@@ -1,4 +1,42 @@
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-kv-cache-iswa.h"
+
+bool llama_memory_selected_sequences_valid(const llama_memory_params & params,uint32_t logical_capacity) noexcept {
+    const auto & selected=params.kv_stream_selected_sequences;
+    if (selected.empty()) return true;
+    if (!logical_capacity || logical_capacity>LLAMA_MAX_SEQ || selected.size()>logical_capacity) return false;
+    for (size_t i=0;i<selected.size();++i) {
+        if (selected[i]<0 || uint32_t(selected[i])>=logical_capacity) return false;
+        for (size_t j=0;j<i;++j) if (selected[i]==selected[j]) return false;
+    }
+    return true;
+}
+
+// Resolve storage roles without assuming a hybrid memory layout or changing ownership.
+llama_memory_kv_resources llama_memory_kv_resources_get(llama_memory_t memory) noexcept {
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
+        return {hybrid->get_mem_attn(), nullptr, hybrid->get_mem_recr()};
+    }
+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory)) {
+        return {iswa->get_base(), iswa->get_swa(), nullptr};
+    }
+    if (auto * cache = dynamic_cast<llama_kv_cache *>(memory)) {
+        return {cache, nullptr, nullptr};
+    }
+    return {};
+}
+
+// Resolve the full-cache microbatch alongside the matching storage adapter.
+const llama_kv_cache_context * llama_memory_kv_context_get(const llama_memory_context_i * context) noexcept {
+    if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid_context *>(context)) {
+        return hybrid->get_attn();
+    }
+    if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa_context *>(context)) {
+        return iswa->get_base();
+    }
+    return dynamic_cast<const llama_kv_cache_context *>(context);
+}
 
 #include "llama-ext.h"
 #include "llama-io.h"

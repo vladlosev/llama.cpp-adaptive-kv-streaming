@@ -8,6 +8,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-context.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <random>
 #include <regex>
@@ -329,7 +331,7 @@ struct kv_writer {
     }
 };
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, bool multi_recurrent = false) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -436,6 +438,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head_kv = 2;
         n_layer   = 4;
     }
+    if (multi_recurrent && arch == LLM_ARCH_QWEN35) {
+        n_layer = 4;
+    }
     n_layer = std::max(n_layer, n_layer_min);
     const uint32_t n_embd_head = arch == LLM_ARCH_AION
         ? 64
@@ -469,7 +474,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_LOGIT_SCALE,             1.0f);
     ms.add_kv(LLM_KV_TIME_MIX_EXTRA_DIM,      uint32_t(64));
     ms.add_kv(LLM_KV_TIME_DECAY_EXTRA_DIM,    uint32_t(128));
-    ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(2));
+    ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(multi_recurrent && arch == LLM_ARCH_QWEN35 ? 4 : 2));
 
     if (arch == LLM_ARCH_PLAMO2 || arch == LLM_ARCH_JAMBA || arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE ||
             arch == LLM_ARCH_GRANITE_HYBRID || arch == LLM_ARCH_LFM2 || arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_LFM3 ||
@@ -1065,6 +1070,38 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
     return true;
 }
 
+// Verify compute-memory reports match either measured requirements or attached scheduler storage.
+static void test_compute_memory_reporting(llama_context * lctx, bool no_alloc) {
+    ggml_backend_sched_t sched = lctx->get_sched();
+    std::map<ggml_backend_buffer_type_t, size_t> allocated;
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        ggml_backend_buffer_type_t buft = ggml_backend_sched_get_buffer_type(sched, backend);
+        const size_t size = ggml_backend_sched_get_buffer_size(sched, backend);
+        if (no_alloc) {
+            GGML_ASSERT(size == 0);
+        } else {
+            allocated[buft] = std::max(allocated[buft], size);
+        }
+    }
+
+    const llama_memory_breakdown breakdown = lctx->memory_breakdown();
+    if (no_alloc) {
+        size_t measured = 0;
+        for (const auto & entry : breakdown) {
+            measured += entry.second.compute;
+        }
+        GGML_ASSERT(measured > 0);
+        return;
+    }
+
+    for (const auto & entry : allocated) {
+        auto found = breakdown.find(entry.first);
+        GGML_ASSERT(found != breakdown.end());
+        GGML_ASSERT(found->second.compute == entry.second);
+    }
+}
+
 static std::string get_tmp_gguf_path() {
     static size_t id = 0;
     return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
@@ -1074,7 +1111,7 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, bool no_alloc = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -1083,6 +1120,7 @@ static llama_model_ptr get_model(
     model_params.devices = devs_copy.data();
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
+    model_params.no_alloc = no_alloc;
 
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
     llama_model_ptr model(gguf_ctx != nullptr ?
@@ -1098,8 +1136,8 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f, bool no_alloc = false) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, no_alloc);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1119,6 +1157,11 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     if (!lctx) {
         throw std::runtime_error("failed to create llama context");
     }
+    if (devs.empty()) {
+        GGML_ASSERT(lctx->uses_compute_arenas() != no_alloc);
+        GGML_ASSERT(lctx->uses_memory_coordinator() != no_alloc);
+    }
+    test_compute_memory_reporting(lctx.get(), no_alloc);
     return std::make_pair(std::move(model), std::move(lctx));
 }
 
@@ -1311,6 +1354,80 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     }
 
     return nmse(ref, logits);
+}
+
+// Abort a CPU graph, then verify the next request recreates coordinated workspace and remains numerically stable.
+static void test_compute_arena_abort(llama_model * model, llama_context * ctx,
+        const std::vector<llama_token> & tokens, const std::vector<float> & expected) {
+    if (!ctx->uses_memory_coordinator()) return;
+    llama_memory_clear(llama_get_memory(ctx), true);
+    common_batch batch(ctx);
+    for (int i = 0; i < 4; ++i) batch.add(tokens[i],i,0,true);
+    llama_set_abort_callback(ctx, [](void *) { return true; }, nullptr);
+    const int result = llama_process(ctx,LLAMA_PROCESS_TYPE_DECODE,batch.get());
+    llama_set_abort_callback(ctx, nullptr, nullptr);
+    GGML_ASSERT(result != 0);
+    llama_memory_clear(llama_get_memory(ctx), true);
+    const auto actual = get_logits(model, ctx, tokens);
+    GGML_ASSERT(nmse(expected, actual) <= 1e-4);
+}
+
+// Run a short prefill followed by one TG1 step and return the resulting logits.
+static std::vector<float> get_tg1_logits(
+        llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens) {
+    constexpr uint32_t n_prefill = 16;
+    GGML_ASSERT(tokens.size() > n_prefill);
+
+    common_batch prefill(lctx);
+    for (uint32_t pos = 0; pos < n_prefill; ++pos) {
+        prefill.add(tokens[pos],pos,0,pos+1 == n_prefill);
+    }
+    if (llama_process(lctx,LLAMA_PROCESS_TYPE_DECODE,prefill.get())) {
+        throw std::runtime_error("failed to decode short prefill");
+    }
+
+    common_batch tg1(lctx);
+    tg1.add(tokens[n_prefill],n_prefill,0,true);
+    if (llama_process(lctx,LLAMA_PROCESS_TYPE_DECODE,tg1.get())) {
+        throw std::runtime_error("failed to decode TG1 token");
+    }
+
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const float * logits = llama_get_logits_ith(lctx, 0);
+    std::vector<float> result(logits, logits + n_vocab);
+    return result;
+}
+
+// Rebuild arena-backed scheduler storage repeatedly and verify that graph placement remains numerically stable.
+static void test_compute_arena_rereserve(
+        llama_model * model,
+        llama_context * lctx,
+        const std::vector<llama_token> & tokens,
+        const std::vector<float> & expected) {
+    if (!lctx->uses_compute_arenas()) {
+        return;
+    }
+
+    llama_memory_clear(llama_get_memory(lctx), true);
+    const std::vector<float> expected_tg1 = get_tg1_logits(model, lctx, tokens);
+    llama_memory_clear(llama_get_memory(lctx), true);
+    for (int i = 0; i < 16; ++i) {
+        llama_set_causal_attn(lctx, false);
+        lctx->sched_reserve();
+        GGML_ASSERT(lctx->uses_compute_arenas());
+
+        llama_set_causal_attn(lctx, true);
+        lctx->sched_reserve();
+        GGML_ASSERT(lctx->uses_compute_arenas());
+    }
+
+    const std::vector<float> actual = get_logits(model, lctx, tokens);
+    const double error = nmse(expected, actual);
+    GGML_ASSERT(error <= 1e-4);
+
+    llama_memory_clear(llama_get_memory(lctx), true);
+    const std::vector<float> actual_tg1 = get_tg1_logits(model, lctx, tokens);
+    GGML_ASSERT(nmse(expected_tg1, actual_tg1) <= 1e-4);
 }
 
 static bool moe_mandatory(const llm_arch arch) {
@@ -1522,6 +1639,12 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
             const std::uintmax_t size = std::filesystem::file_size(path);
             LOG_CNT(" (%.2f MB)\n", (double) size / (1024.0 * 1024.0));
         }
+        if (arch == LLM_ARCH_QWEN35) {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, false, 0, true);
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+            const std::string path = dir + "/qwen35-multi-recurrent.gguf";
+            llama_model_save_to_file(model.get(), path.c_str());
+        }
     }
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
     return 0;
@@ -1563,6 +1686,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     }, &ud);
 
     const std::vector<llama_token> tokens = get_tokens(128, 128, seed);
+
+    if (arch_matches(arch_filter,LLM_ARCH_LLAMA)) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+        auto model_and_ctx = get_model_and_ctx(
+            gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, false, nullptr, 0, 0.0f, true);
+        GGML_ASSERT(!model_and_ctx.second->uses_compute_arenas());
+    }
 
     struct device_config {
         std::vector<ggml_backend_dev_t> devs;
@@ -1721,11 +1851,18 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
+                        if (arch == LLM_ARCH_LLAMA && !moe) {
+                            test_compute_arena_abort(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, logits_cpu);
+                        }
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
+                        if (arch == LLM_ARCH_LLAMA && !moe) {
+                            test_compute_arena_rereserve(
+                                model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, logits_dev);
+                        }
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
                         status_nmse = "\033[1;32mOK\033[0m";

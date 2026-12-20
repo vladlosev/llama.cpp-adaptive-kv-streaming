@@ -3,10 +3,37 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-kv-stream-model.h"
+#include <stdexcept>
 
 //
 // llama_memory_hybrid
 //
+
+llama_memory_hybrid::llama_memory_hybrid(
+        const llama_model & model,
+                ggml_type   type_k,
+                ggml_type   type_v,
+                     bool   v_trans,
+                 uint32_t   kv_size,
+                 uint32_t   n_pad,
+                 uint32_t   n_swa,
+           llama_swa_type   swa_type,
+                ggml_type   type_r,
+                ggml_type   type_s,
+                 uint32_t   rs_size,
+                 uint32_t   n_seq_max,
+                 uint32_t   n_rs_seq,
+                     bool   offload,
+                     bool   unified,
+    const layer_filter_cb & filter_attn,
+    const layer_filter_cb & filter_recr,
+    const llama_memory_params * stream) :
+    llama_memory_hybrid(model, false, type_k, type_v, v_trans, kv_size, n_swa, swa_type,
+            type_r, type_s, rs_size, n_seq_max, n_rs_seq, false, offload, unified,
+            filter_attn, filter_recr, stream) {
+    GGML_UNUSED(n_pad);
+}
 
 llama_memory_hybrid::llama_memory_hybrid(
         const llama_model & model,
@@ -30,7 +57,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+    const llama_memory_params * stream) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -50,7 +78,9 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        "",
+        stream
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -64,8 +94,21 @@ llama_memory_hybrid::llama_memory_hybrid(
         rs_replay,
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
-            : filter_recr
-    )) {}
+            : filter_recr,
+        stream && stream->kv_stream_rs_rollback,
+        stream && (stream->measure_only || !stream->kv_stream_selected_sequences.empty() ||
+            (stream->shared_device_memory_bytes && n_seq_max==1)),
+        stream && (stream->measure_only || stream->defer_full_cache ||
+            (stream->shared_device_memory_bytes && n_seq_max==1)),
+        stream && stream->kv_stream_rs_compact
+    )) {
+    if (stream) {
+        auto selected=stream->kv_stream_selected_sequences;
+        if (selected.empty() && stream->shared_device_memory_bytes && n_seq_max==1) selected={0};
+        if (!selected.empty() && !mem_recr->configure_selected_sequences(selected))
+            throw std::runtime_error("failed to configure selected recurrent identities");
+    }
+}
 
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
@@ -143,31 +186,58 @@ void llama_memory_hybrid::clear(bool data) {
     mem_recr->clear(data);
 }
 
+void llama_memory_hybrid::bind_group_mutation(std::function<bool(const std::function<bool()> &)> mutation) {
+    group_mutation=std::move(mutation);
+}
+
 bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-    // Try removing from the recurrent cache first since it may fail. If it does
-    // fail, the cache will not have been mutated.
-    if (!mem_recr->seq_rm(seq_id, p0, p1)) {
-        return false;
+    size_t keep = 0;
+    if (!mem_attn->kv_stream_can_remove(seq_id,p0,p1,&keep)) return false;
+    // A full serial-request reset invalidates the retained MTP layer as well.
+    // Retire its ring guard before recurrent state is mutated, so a failed
+    // release leaves both target memories unchanged.
+    if (auto * stream = mem_attn->get_kv_stream()) {
+        if (!keep &&
+                stream->has_mtp_layer() && !stream->release_mtp_layer()) return false;
     }
-    return mem_attn->seq_rm(seq_id, p0, p1);
+    const auto remove=[&] {
+        return mem_recr->seq_rm(seq_id,p0,p1) && mem_attn->seq_rm(seq_id,p0,p1);
+    };
+    return group_mutation ? group_mutation(remove) : remove();
 }
 
 void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    if (mem_attn->get_kv_stream()) {
+        if (seq_id_src != seq_id_dst) LLAMA_LOG_ERROR("%s: KV streaming does not support sequence copies\n",__func__);
+        return;
+    }
     mem_attn->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
 void llama_memory_hybrid::seq_keep(llama_seq_id seq_id) {
+    if (mem_attn->get_kv_stream()) {
+        if (seq_id != 0) LLAMA_LOG_ERROR("%s: KV streaming only supports sequence zero\n",__func__);
+        return;
+    }
     mem_attn->seq_keep(seq_id);
     mem_recr->seq_keep(seq_id);
 }
 
 void llama_memory_hybrid::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    if (mem_attn->get_kv_stream()) {
+        if (shift) LLAMA_LOG_ERROR("%s: KV streaming does not support position shifts\n",__func__);
+        return;
+    }
     mem_attn->seq_add(seq_id, p0, p1, shift);
     mem_recr->seq_add(seq_id, p0, p1, shift);
 }
 
 void llama_memory_hybrid::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    if (mem_attn->get_kv_stream()) {
+        if (d != 1) LLAMA_LOG_ERROR("%s: KV streaming does not support position rescaling\n",__func__);
+        return;
+    }
     mem_attn->seq_div(seq_id, p0, p1, d);
     mem_recr->seq_div(seq_id, p0, p1, d);
 }
@@ -201,8 +271,12 @@ void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
     try {
         mem_recr->state_read(io, seq_id, flags);
     } catch (...) {
-        // a failed restore leaves the sequence empty in both caches
-        mem_attn->state_clear(seq_id);
+        // the attention part is already restored - undo it
+        if (mem_attn->get_kv_stream()) {
+            clear(true);
+        } else {
+            mem_attn->state_clear(seq_id);
+        }
 
         throw;
     }

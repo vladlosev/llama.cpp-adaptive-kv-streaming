@@ -271,7 +271,7 @@ static void llama_tensor_dequantize_impl(ggml_type type,
         size_t thr_elems = thr_blocks * block_size; // number of elements for this thread
         const size_t thr_block_bytes = thr_blocks * block_size_bytes; // number of input bytes for this thread
 
-        auto compute = [qtype] (ggml_type typ, const uint8_t * inbuf, float * outbuf, int nels) {
+        auto compute = [qtype] (ggml_type typ, const uint8_t * inbuf, float * outbuf, size_t nels) {
             if (typ == GGML_TYPE_F16) { ggml_fp16_to_fp32_row((const ggml_fp16_t *)inbuf, outbuf, nels); }
             else if (typ == GGML_TYPE_BF16) { ggml_bf16_to_fp32_row((const ggml_bf16_t *)inbuf, outbuf, nels); }
             else { qtype->to_float(inbuf, outbuf, nels); }

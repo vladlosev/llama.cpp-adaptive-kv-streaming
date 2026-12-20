@@ -4,6 +4,7 @@
 
 #include <cfloat>
 #include <cmath>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -394,7 +395,7 @@ static bool log_mel_spectrogram(
         samples_padded.resize(n_samples + stage_1_pad + stage_2_pad * 2);
         std::copy(samples, samples + n_samples, samples_padded.begin() + stage_2_pad);
         // pad 30 seconds of zeros at the end of audio (480,000 samples) + reflective pad 200 samples at the end of audio
-        std::fill(samples_padded.begin() + n_samples + stage_2_pad, samples_padded.begin() + n_samples + stage_1_pad + 2 * stage_2_pad, 0);
+        std::fill(samples_padded.begin() + n_samples + stage_2_pad, samples_padded.begin() + n_samples + stage_1_pad + 2 * stage_2_pad, 0.0f);
         // reflective pad 200 samples at the beginning of audio
         if (n_samples < stage_2_pad + 1) {
             // TODO: Handle short audio differently or return error
@@ -1861,27 +1862,39 @@ void mtmd_audio_preprocessor_parakeet::initialize() {
 
 // log-mel without normalization
 bool mtmd_audio_preprocessor_parakeet::log_mel(const float * samples, size_t n_samples_in, mtmd_audio_mel & out_full, bool shape_only) const {
+    if (n_samples_in == 0 || n_samples_in > size_t(INT_MAX)) {
+        return false;
+    }
+    const int n_fft_bins = static_cast<int>(mel_config.n_fft_bins);
+    if (n_fft_bins < 2 || n_fft_bins > INT_MAX / 2 + 1 || mel_config.hop_length <= 0) {
+        return false;
+    }
+
     GGML_ASSERT(!cache.sin_vals.empty());
     GGML_ASSERT(!cache.cos_vals.empty());
     GGML_ASSERT(!cache.filters.data.empty());
 
-    const int frame_size = (mel_config.n_fft_bins - 1) * 2;
+    const int frame_size = (n_fft_bins - 1) * 2;
+    const size_t pad = size_t(frame_size / 2);
+    if (n_samples_in > size_t(INT_MAX) - 2 * pad) {
+        return false;
+    }
+    const int n_samples_padded = static_cast<int>(n_samples_in + 2 * pad);
 
     // Apply preemphasis filter (high-pass): x[i] = x[i] - 0.97 * x[i-1]
     std::vector<float> samples_preprocessed(samples, samples + n_samples_in);
     {
         const float preemph = 0.97f;
-        for (int i = n_samples_in - 1; i > 0; i--) {
+        for (int i = static_cast<int>(n_samples_in) - 1; i > 0; i--) {
             samples_preprocessed[i] = samples_preprocessed[i] - preemph * samples_preprocessed[i - 1];
         }
     }
 
     // Parakeet uses centered constant padding
-    const size_t pad = (size_t)(frame_size / 2);
     std::vector<float> samples_padded(n_samples_in + 2 * pad, 0.0f);
     std::copy(samples_preprocessed.begin(), samples_preprocessed.end(), samples_padded.begin() + pad);
 
-    if (!log_mel_spectrogram(samples_padded.data(), (int) samples_padded.size(), mel_config, shape_only, out_full)) {
+    if (!log_mel_spectrogram(samples_padded.data(), n_samples_padded, mel_config, shape_only, out_full)) {
         return false;
     }
     out_full.n_len_org = out_full.n_len;
@@ -1892,7 +1905,7 @@ bool mtmd_audio_preprocessor_parakeet::process(const float * samples,
                                                     size_t   n_samples_in,
                                std::vector<mtmd_audio_mel> & output,
                                bool                          shape_only) const {
-    if (n_samples_in == 0) {
+    if (n_samples_in == 0 || n_samples_in > size_t(INT_MAX)) {
         return false;
     }
 
@@ -1909,7 +1922,7 @@ bool mtmd_audio_preprocessor_parakeet::process(const float * samples,
         // Per-feature normalization (only on valid frames)
         {
             const double eps = 1e-5;
-            int valid_frames = n_cur / hparams.audio_hop_len;
+            const int valid_frames = static_cast<int>(n_cur / hparams.audio_hop_len);
 
             for (int j = 0; j < out_full.n_mel; j++) {
                 double sum = 0.0;

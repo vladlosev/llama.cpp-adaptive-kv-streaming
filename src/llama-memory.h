@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "llama-graph.h"
+#include "../ggml/src/ggml-backend-memory.h"
 
 #include <map>
 #include <memory>
@@ -14,6 +15,21 @@ class llama_batch_allocr;
 
 class llama_io_write_i;
 class llama_io_read_i;
+class llama_kv_stream_logical_cache;
+class llama_kv_stream_group_model;
+class llama_kv_cache;
+class llama_kv_cache_context;
+class llama_memory_recurrent;
+
+// Borrow cache roles for the lifetime of their memory owner; this does not admit a streamed model.
+struct llama_memory_kv_resources {
+    llama_kv_cache * full = nullptr;
+    llama_kv_cache * bounded = nullptr;
+    llama_memory_recurrent * recurrent = nullptr;
+};
+
+llama_memory_kv_resources llama_memory_kv_resources_get(llama_memory_t memory) noexcept;
+const llama_kv_cache_context * llama_memory_kv_context_get(const llama_memory_context_i * context) noexcept;
 
 struct llama_memory_params {
     // kv cache
@@ -29,6 +45,22 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+    llama_kv_stream_logical_cache * mtp_host_cache = nullptr;
+    ggml_backend_t kv_stream_backend = nullptr;
+    size_t kv_stream_pool_bytes = 0;
+    size_t shared_device_memory_bytes = 0;
+    uint32_t kv_stream_auxiliary_layers = 0;
+    bool kv_stream_rs_rollback = false;
+    bool kv_stream_rs_compact = false;
+    uint32_t kv_stream_max_rows = 0;
+    uint32_t kv_stream_max_decode_rows = 4;
+    ggml_backend_memory_lease_t bounded_cache_lease = nullptr;
+    bool defer_bounded_cache = false;
+    bool measure_only = false;
+    bool defer_full_cache = false;
+    llama_kv_stream_group_model * kv_stream_group = nullptr;
+    // Empty preserves the native logical/physical sequence capacity.
+    std::vector<llama_seq_id> kv_stream_selected_sequences = {};
 };
 
 // the tensor contexts and backend buffers of a memory instance
@@ -57,6 +89,8 @@ struct llama_memory_bufs {
 
     const bool no_alloc;
 };
+
+bool llama_memory_selected_sequences_valid(const llama_memory_params & params, uint32_t logical_capacity) noexcept;
 
 enum llama_memory_status {
     LLAMA_MEMORY_STATUS_SUCCESS = 0,
@@ -131,6 +165,13 @@ struct llama_memory_i {
 
     // getters
     virtual bool get_can_shift() const = 0;
+
+    // build a reserve graph for a pending update such as K-shift, if any
+    virtual ggml_cgraph * build_graph_update(llm_graph_result * res, llama_context * lctx) const {
+        GGML_UNUSED(res);
+        GGML_UNUSED(lctx);
+        return nullptr;
+    }
 
     //
     // ops
