@@ -1274,6 +1274,9 @@ struct ggml_backend_cuda_workspace_context : ggml_backend_cuda_context {
 
 static ggml_backend_operator_workspace_status ggml_cuda_operator_workspace_query_context(
         ggml_backend_cuda_workspace_context &,const ggml_tensor *,ggml_backend_operator_workspace &,bool native=false);
+bool ggml_cuda_mmq_few_workspace_plan(const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, const ggml_tensor * dst, const int cc,
+        ggml_backend_operator_workspace & output);
 static ggml_backend_operator_workspace_status ggml_cuda_operator_graph_plan(
     ggml_backend_cuda_workspace_context &,const ggml_cgraph *,ggml_backend_operator_phase_workspace &,bool);
 static bool ggml_cuda_operator_graph_admitted(ggml_backend_cuda_workspace_context &,const ggml_cgraph *);
@@ -5053,6 +5056,8 @@ static ggml_backend_operator_workspace_status ggml_cuda_operator_workspace_query
                 if (!ggml_cuda_mmq_workspace_plan(a,b,op,caps.cc,caps.shared_bytes_per_block,caps.nsm,next)) return status::unsupported;
                 break;
             case ggml_cuda_matmul_route::mmq_few:
+                if (!ggml_cuda_mmq_few_workspace_plan(a,b,nullptr,op,caps.cc,next)) return status::unsupported;
+                break;
             case ggml_cuda_matmul_route::fp8:
                 return status::unsupported;
             case ggml_cuda_matmul_route::cublas: {

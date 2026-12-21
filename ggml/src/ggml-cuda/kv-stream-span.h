@@ -16,14 +16,16 @@ struct ggml_cuda_kv_span {
     int64_t v_head_stride = 0;
 };
 
-// Validate encoded plane strides independently; the owner must also validate allocation extents.
+// Validate encoded plane strides independently; quantized rows may only be pair-aligned.
 static inline bool ggml_cuda_kv_spans_validate(
         const ggml_cuda_kv_span * spans, size_t count, int64_t tokens, int64_t heads,
-        int64_t k_row_bytes, int64_t v_row_bytes) {
+        int64_t k_row_bytes, int64_t v_row_bytes, bool k_quantized = false, bool v_quantized = false) {
     const int64_t limit = std::numeric_limits<int64_t>::max();
+    const int64_t k_align = k_quantized ? 2 : 16, v_align = v_quantized ? 2 : 16;
     if (!spans || count == 0 || count > 3 || tokens <= 0 || tokens > INT32_MAX ||
             heads <= 0 || heads > INT32_MAX || k_row_bytes <= 0 || v_row_bytes <= 0 ||
-            k_row_bytes > INT32_MAX || v_row_bytes > INT32_MAX || k_row_bytes%16 || v_row_bytes%16) return false;
+            k_row_bytes > INT32_MAX || v_row_bytes > INT32_MAX ||
+            k_row_bytes%k_align || v_row_bytes%v_align) return false;
     int64_t first = 0;
     for (size_t i = 0; i < count; ++i) {
         const auto & span = spans[i];
@@ -32,11 +34,13 @@ static inline bool ggml_cuda_kv_spans_validate(
         const int64_t rows[2] = {span.k_token_stride, span.v_token_stride};
         const int64_t head_strides[2] = {span.k_head_stride, span.v_head_stride};
         const int64_t row_bytes[2] = {k_row_bytes, v_row_bytes};
+        const int64_t aligns[2] = {k_align, v_align};
         for (int plane = 0; plane < 2; ++plane) {
             const auto address = reinterpret_cast<uintptr_t>(bases[plane]);
             const int64_t row_stride = rows[plane], head_stride = head_strides[plane];
-            if (!address || address%16 || row_stride < row_bytes[plane] || row_stride%16 ||
-                    head_stride < row_bytes[plane] || head_stride%16 || (span.tokens-1) > limit/row_stride) return false;
+            const int64_t align = aligns[plane];
+            if (!address || address%align || row_stride < row_bytes[plane] || row_stride%align ||
+                    head_stride < row_bytes[plane] || head_stride%align || (span.tokens-1) > limit/row_stride) return false;
             const int64_t row_offset = (span.tokens-1)*row_stride;
             if (heads-1 > (limit-row_offset)/head_stride) return false;
             const int64_t last = row_offset+(heads-1)*head_stride;

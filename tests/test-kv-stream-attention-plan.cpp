@@ -109,7 +109,7 @@ int main() {
     });
     t.test("wide_mma_queries_use_stock_column_groups", [](testing & t) {
         for (uint32_t queries = 1; queries <= 8; ++queries) {
-            for (int ratio : {2, 6, 8}) {
+            for (int ratio : {2, 6, 8, 16}) {
                 const int columns = ratio > 4 ? 8 : 2;
                 const int expected = queries <= uint32_t(8/columns) ? 8/columns :
                     queries <= uint32_t(16/columns) ? 16/columns :
@@ -121,7 +121,7 @@ int main() {
     });
     t.test("prefill_mma_widths_preserve_stock_buckets_and_multiple_query_tiles", [](testing & t) {
         for (uint32_t queries : {9u,16u,17u,32u,33u,64u,65u,129u,256u,512u,1024u}) {
-            for (int ratio : {2,6,8}) for (bool turing : {false,true}) {
+            for (int ratio : {2,6,8,16}) for (bool turing : {false,true}) {
                 const int groups=ratio > 4 ? 8 : 2;
                 const int expected=queries <= uint32_t(8/groups) ? 8/groups :
                     queries <= uint32_t(16/groups) ? 16/groups :
@@ -145,7 +145,7 @@ int main() {
     });
     t.test("turing_only_mma_keeps_stock_multiple_query_tiles", [](testing & t) {
         for (uint32_t queries = 1; queries <= 8; ++queries) {
-            for (int ratio : {2, 6, 8}) {
+            for (int ratio : {2, 6, 8, 16}) {
                 const int columns = ratio > 4 ? 8 : 2;
                 const int expected = queries <= uint32_t(8/columns) ? 8/columns :
                     queries <= uint32_t(16/columns) ? 16/columns : 32/columns;
@@ -260,11 +260,17 @@ int main() {
             t.assert_equal(16u,ggml_cuda_kv_stream_vector_values_per_thread(type,610));
             t.assert_equal(32u,ggml_cuda_kv_stream_vector_values_per_thread(type,700));
             t.assert_equal(32u,ggml_cuda_kv_stream_vector_values_per_thread(type,1200));
+            t.assert_equal(8u,ggml_cuda_kv_stream_vector_values_per_thread(type,610,128));
+            t.assert_equal(16u,ggml_cuda_kv_stream_vector_values_per_thread(type,700,128));
+            t.assert_equal(16u,ggml_cuda_kv_stream_vector_values_per_thread(type,1200,128));
         }
         for (auto type : {GGML_TYPE_Q4_0,GGML_TYPE_Q4_1,GGML_TYPE_Q5_0,GGML_TYPE_Q5_1,GGML_TYPE_Q8_0}) {
-            for (int cc : {610,700,860,1200})
+            for (int cc : {610,700,860,1200}) {
                 t.assert_equal(8u,ggml_cuda_kv_stream_vector_values_per_thread(type,cc));
+                t.assert_equal(4u,ggml_cuda_kv_stream_vector_values_per_thread(type,cc,128));
+            }
         }
+        t.assert_equal(0u,ggml_cuda_kv_stream_vector_values_per_thread(GGML_TYPE_F16,1200,512));
     });
     t.test("turing_has_the_existing_quantized_two_query_mma_path", [](testing & t) {
         using path = ggml_cuda_kv_stream_attention_path;

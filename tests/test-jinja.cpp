@@ -1208,6 +1208,28 @@ static void test_filters(testing & t) {
         "xyz"
     );
 
+    test_template(t, "unique",
+        "{{ items|unique|join(',') }}",
+        {{"items", json::array({"a", "b", "A", "c", "b"})}},
+        "a,b,c"
+    );
+
+    test_template(t, "unique case sensitive",
+        "{{ items|unique(case_sensitive=true)|join(',') }}",
+        {{"items", json::array({"a", "b", "A", "c", "b"})}},
+        "a,b,A,c"
+    );
+
+    test_template(t, "unique with attribute",
+        "{% for item in items|unique(attribute='kind') %}{{ item.name }}{% endfor %}",
+        {{"items", json::array({
+            {{"name", "a"}, {"kind", "x"}},
+            {{"name", "b"}, {"kind", "y"}},
+            {{"name", "c"}, {"kind", "x"}},
+        })}},
+        "ab"
+    );
+
     test_template(t, "join",
         "{{ items|join(', ') }}",
         {{"items", json::array({"a", "b", "c"})}},

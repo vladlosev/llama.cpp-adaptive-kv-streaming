@@ -876,7 +876,7 @@ llama_context::llama_context(
         group_selected=selected;
         if (params.ctx_type==LLAMA_CONTEXT_TYPE_MTP || block) group_target=params.ctx_other;
     } else if (!selected.empty()) throw std::runtime_error("selected IDs require group initialization");
-    if (measurement_only && ((model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_GEMMA4) ||
+    if (measurement_only && ((model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_GEMMA4 && model.arch != LLM_ARCH_MUSE_GLIMMER) ||
             hparams.vocab_only || params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || params.ctx_other ||
             params.kv_stream_pool_bytes || params.shared_device_memory_bytes ||
             (model.arch==LLM_ARCH_QWEN35 && params.n_rs_seq>7) ||
@@ -1117,7 +1117,7 @@ llama_context::llama_context(
         throw std::runtime_error("kv_stream_pool_bytes and shared_device_memory_bytes are mutually exclusive");
     }
     if (params.kv_stream_pool_bytes || params.shared_device_memory_bytes) {
-        if ((model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_GEMMA4) || params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || params.ctx_other ||
+        if ((model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_GEMMA4 && model.arch != LLM_ARCH_MUSE_GLIMMER) || params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || params.ctx_other ||
                 model.no_alloc() || hparams.vocab_only || model.devices.size() != 1 || (!group_initializing && cparams.n_seq_max != 1) ||
                 !cparams.offload_kqv || params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED ||
                 !cparams.causal_attn || params.embeddings || model.devices.front().is_meta || !llama_kv_stream_device_buffer_type(model.devices.front().dev)) {
@@ -1483,7 +1483,7 @@ llama_context::llama_context(
         }
         params_mem.kv_stream_rs_rollback=cparams.recurrent_rollback_ram && cparams.n_rs_seq!=0;
         params_mem.kv_stream_rs_compact=cparams.recurrent_rollback_compact && cparams.kv_streaming() && cparams.n_rs_seq!=0;
-        if (model.arch == LLM_ARCH_GEMMA4 && cparams.shared_device_memory_bytes) {
+        if ((model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_MUSE_GLIMMER) && cparams.shared_device_memory_bytes) {
             if (params.swa_full) throw std::runtime_error("Gemma arena streaming requires bounded SWA storage (swa_full=false)");
             params_mem.defer_bounded_cache=true;
         }
@@ -1945,6 +1945,11 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
 bool llama_context::sched_shareable() const {
     // also without allocations, where the MoE cache only tells what it would keep in the compute buffers
     if (moe_cache && moe_cache->borrow_size(nullptr) > 0) {
+        return false;
+    }
+
+    // an arena-backed parent cannot grow a shared child compute buffer
+    if (compute_memory && !cparams.kv_streaming()) {
         return false;
     }
 

@@ -69,6 +69,13 @@ int main() {
                 t.assert_true(std::memcmp(&saved,&wide,sizeof(wide)) == 0);
             }
         }
+        ggml_cuda_fattn_mma_resume_layout narrow128, wide128;
+        if (!t.assert_true(ggml_cuda_fattn_mma_resume_layout_make(12,17,128,4,2,narrow128,41,true,128))) return;
+        if (!t.assert_true(ggml_cuda_fattn_mma_resume_layout_make(12,17,128,2,8,wide128,41,true,128))) return;
+        t.assert_equal(size_t(64+4*sizeof(float)),narrow128.thread_bytes);
+        t.assert_equal(size_t(128+4*sizeof(float)),wide128.thread_bytes);
+        ggml_cuda_fattn_mma_resume_layout invalid128;
+        t.assert_true(!ggml_cuda_fattn_mma_resume_layout_make(12,17,128,4,2,invalid128,41,true,384));
         ggml_cuda_fattn_tile_resume_geometry g{512,32,4,4,1,8,64,64,17,4};
         ggml_cuda_fattn_tile_resume_layout tile;
         if (!t.assert_true(ggml_cuda_fattn_tile_resume_layout_make(g,8192,tile))) return;
@@ -76,6 +83,18 @@ int main() {
         t.assert_equal(size_t(512*32*4*4),tile.output_bytes);
         t.assert_true(tile.state_offset+tile.state_bytes <= tile.partial_offset);
         t.assert_true(tile.output_offset+tile.output_bytes <= tile.bytes);
+    });
+    t.test("encoded_head128_span_strides_keep_quantized_alignment", [&](testing & t) {
+        ggml_cuda_kv_span span{reinterpret_cast<const char *>(uintptr_t(0x10000)),
+            reinterpret_cast<const char *>(uintptr_t(0x20000)), 0, 32, 272, 272, 136, 136};
+        t.assert_true(ggml_cuda_kv_spans_validate(&span,1,32,2,136,136,true,true));
+        t.assert_true(!ggml_cuda_kv_spans_validate(&span,1,32,2,136,136));
+        auto bad=span; bad.k_head_stride=135;
+        t.assert_true(!ggml_cuda_kv_spans_validate(&bad,1,32,2,136,136,true,true));
+        bad=span; bad.v_token_stride=134;
+        t.assert_true(!ggml_cuda_kv_spans_validate(&bad,1,32,2,136,136,true,true));
+        bad=span; bad.k=reinterpret_cast<const char *>(uintptr_t(0x10001));
+        t.assert_true(!ggml_cuda_kv_spans_validate(&bad,1,32,2,136,136,true,true));
     });
     t.test("mma_compact_checkpoints_only_store_multitile_native_slices",[&](testing & t) {
         for (size_t destinations : {1u,2u,7u}) for (size_t tiles : {1u,2u,7u,41u})

@@ -11,6 +11,7 @@
 #include "llama-memory-bounded-kv.h"
 #include "llama-context-memory.h"
 #include "ggml-alloc.h"
+#include "../ggml/src/ggml-backend-execution.h"
 #include "../ggml/src/ggml-kv-stream-device.h"
 
 #include <algorithm>
@@ -537,7 +538,7 @@ llama_kv_cache::llama_kv_cache(
     if (stream && !measure_only && !full_pending && !grouped && !mtp_host && !bounded_lease && !bounded_pending) {
         if (model.arch == LLM_ARCH_GEMMA4 && stream->kv_stream_auxiliary_layers)
             throw std::runtime_error("Gemma shared-KV drafting does not allocate auxiliary KV histories");
-        if ((model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_GEMMA4) || no_alloc || v_trans ||
+        if ((model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_GEMMA4 && model.arch != LLM_ARCH_MUSE_GLIMMER) || no_alloc || v_trans ||
                 !offload || n_seq_max != 1 || n_swa || other || share || !stream->kv_stream_backend ||
                 kv_size > UINT32_MAX-255) {
             throw std::runtime_error("KV streaming requires an allocated serial CUDA target with supported architecture, Flash Attention and unshared full-attention storage");
@@ -969,7 +970,15 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            if (ggml_backend_buft_is_execution(buft)) {
+                // execution wrappers cannot allocate, so keep rotation constants on the backing device
+                auto * dev = ggml_backend_buft_get_device(buft);
+                buft = dev ? ggml_backend_dev_buffer_type(dev) : nullptr;
+                if (!buft) {
+                    throw std::runtime_error("failed to resolve rotation matrix buffer type");
+                }
+            }
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };

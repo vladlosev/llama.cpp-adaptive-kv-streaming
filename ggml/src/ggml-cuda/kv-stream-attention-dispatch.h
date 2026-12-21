@@ -31,9 +31,10 @@ static inline ggml_cuda_kv_stream_attention_path ggml_cuda_kv_stream_attention_s
     return ggml_cuda_kv_stream_attention_path::none;
 }
 
-// Match stock columns for admitted head-256 groups; Turing-only builds cap tiles at 32 columns.
+// Match stock columns for admitted GQA groups; Turing-only builds cap tiles at 32 columns.
 static inline int ggml_cuda_kv_stream_mma_ncols1(uint32_t queries, int gqa_ratio, bool turing_only = false) {
-    if (!queries || queries > uint32_t(INT32_MAX) || (gqa_ratio != 2 && gqa_ratio != 6 && gqa_ratio != 8)) return 0;
+    if (!queries || queries > uint32_t(INT32_MAX) ||
+            (gqa_ratio != 2 && gqa_ratio != 6 && gqa_ratio != 8 && gqa_ratio != 16)) return 0;
     const int ncols2 = gqa_ratio > 4 ? 8 : 2;
     if (queries <= uint32_t(8/ncols2)) return 8/ncols2;
     if (queries <= uint32_t(16/ncols2)) return 16/ncols2;
@@ -45,7 +46,13 @@ static inline int ggml_cuda_kv_stream_mma_query_tiles(uint32_t queries, int gqa_
     return columns ? int((queries+uint32_t(columns)-1)/uint32_t(columns)) : 0;
 }
 
-// Match the head-256 vector body's compiled copy width, not a newer GPU's physical capability.
-static inline uint32_t ggml_cuda_kv_stream_vector_values_per_thread(ggml_type value, int compiled_cc) {
-    return value == GGML_TYPE_F16 || value == GGML_TYPE_BF16 || value == GGML_TYPE_F32 ? (compiled_cc < 700 ? 16 : 32) : 8;
+// Match the vector body's compiled copy width, not a newer GPU's physical capability.
+static inline uint32_t ggml_cuda_kv_stream_vector_values_per_thread(
+        ggml_type value, int compiled_cc, uint32_t width = 256) {
+    if (width != 128 && width != 256) return 0;
+    if (value == GGML_TYPE_F16 || value == GGML_TYPE_BF16 || value == GGML_TYPE_F32) {
+        return width / (compiled_cc < 700 ? 16u : 8u);
+    }
+    const uint32_t threads = width/4 < 32 ? width/4 : 32;
+    return width / threads;
 }

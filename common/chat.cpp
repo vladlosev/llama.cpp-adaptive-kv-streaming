@@ -1492,8 +1492,9 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const 
         return common_chat_params_init_gpt_oss;
     }
 
-    // Muse Spark shares the Muse recipient protocol and adds a commentary recipient.
-    if (src.find("to=commentary") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
+    // Muse Spark shares the Muse recipient protocol with commentary recipients and uses disable_reasoning.
+    if (src.find("to=commentary") != std::string::npos && src.find("disable_reasoning") != std::string::npos &&
+        src.find("<|eom|>") != std::string::npos) {
         LOG_DBG("Using specialized template: Muse Spark\n");
         return common_chat_params_init_muse_spark;
     }

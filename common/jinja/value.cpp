@@ -1197,6 +1197,32 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
+static bool value_equal(const value & a, const value & b) {
+    if ((a->is_none() || a->is_undefined()) && (b->is_none() || b->is_undefined())) {
+        return true;
+    }
+    if (is_val<value_string>(a) && is_val<value_string>(b)) {
+        return a->as_string().str() == b->as_string().str();
+    }
+    if (is_val<value_bool>(a) && is_val<value_bool>(b)) {
+        return a->as_bool() == b->as_bool();
+    }
+    if (is_val<value_array>(a) && is_val<value_array>(b)) {
+        const auto & aa = a->as_array();
+        const auto & bb = b->as_array();
+        if (aa.size() != bb.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < aa.size(); ++i) {
+            if (!value_equal(aa[i], bb[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return value_compare(a, b, value_compare_op::eq);
+}
+
 static value array_sum(const func_args & args) {
     args.ensure_kwargs({"attribute", "start"});
     args.ensure_count(1, 3);
@@ -1466,33 +1492,36 @@ const func_builtins & value_array_t::get_builtins() const {
         }},
         {"unique", [](const func_args & args) -> value {
             args.ensure_count(1, 3);
-            args.ensure_vals<value_array>();
-            value val       = args.get_pos(0);
-            value val_case  = args.get_kwarg_or_pos("case_sensitive", 1);
-            value attribute = args.get_kwarg_or_pos("attribute",      2);
-            // FIXME: unique is currently always case sensitive
-            //const bool case_sensitive = val_case->as_bool(); // undefined == false
+            if (!is_val<value_array>(args.get_pos(0))) {
+                throw raised_exception("unique() first argument must be an array");
+            }
+            value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
+            value attribute   = args.get_kwarg_or_pos("attribute",      2);
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
-            std::vector<value> result;
+            auto out = mk_val<value_array>();
             std::vector<value> seen;
-            for (const auto & item : val->as_array()) {
-                value key = item;
+            for (const auto & item : args.get_pos(0)->as_array()) {
+                value val = item;
                 if (!attribute->is_undefined()) {
-                    key = get_attribute(item, attribute, undef);
+                    val = get_attribute(val, attribute, undef);
                 }
-                bool dup = false;
-                for (const auto & s : seen) {
-                    if (value_compare(s, key, value_compare_op::eq)) {
-                        dup = true;
+                if (!case_sensitive && is_val<value_string>(val)) {
+                    val = mk_val<value_string>(val->as_string().lowercase());
+                }
+                bool found = false;
+                for (const auto & prev : seen) {
+                    if (value_equal(prev, val)) {
+                        found = true;
                         break;
                     }
                 }
-                if (!dup) {
-                    seen.push_back(key);
-                    result.push_back(item);
+                if (!found) {
+                    seen.push_back(val);
+                    out->push_back(item);
                 }
             }
-            return mk_val<value_array>(std::move(result));
+            return out;
         }},
     };
     return builtins;

@@ -3196,6 +3196,25 @@ int main(int argc, char ** argv) {
                     t.assert_true(bytes > 0);
                 }
             }
+            for (auto pair : {std::pair{GGML_TYPE_Q8_0,GGML_TYPE_Q4_0},std::pair{GGML_TYPE_F16,GGML_TYPE_F16}}) {
+                for (uint32_t rows : {1u,2u,3u,4u}) {
+                    const ggml_kv_stream_attention_request request{{pair.first,pair.second,128,128,2,256,128},32,rows,262144};
+                    ggml_kv_stream_resume_plan plan;
+                    t.assert_true(ggml_kv_stream_resume_plan_query(ops,backend.get(),request,plan));
+                    t.assert_equal(uint32_t(128),plan.head_dim_k);
+                    t.assert_equal(uint32_t(128),plan.head_dim_v);
+                    size_t bytes=0;
+                    t.assert_true(ggml_kv_stream_workspace_query(ops,backend.get(),request,
+                        ggml_kv_stream_workspace_kind::decode,bytes) && bytes > 0);
+                }
+                const ggml_kv_stream_attention_request prefill{{pair.first,pair.second,128,128,2,256,128},32,256,262144};
+                size_t bytes=0;
+                t.assert_true(ggml_kv_stream_workspace_query(ops,backend.get(),prefill,
+                    ggml_kv_stream_workspace_kind::prefill,bytes) && bytes > 0);
+                t.assert_true(ggml_kv_stream_workspace_query(ops,backend.get(),prefill,
+                    ggml_kv_stream_workspace_kind::prefill_mask_bounds,bytes));
+                t.assert_equal(size_t(0),bytes);
+            }
             const ggml_kv_stream_attention_request valid{{GGML_TYPE_Q8_0,GGML_TYPE_Q4_0,512,512,4,256,128},32,4,8192};
             for (int defect=0;defect<6;++defect) {
                 auto request=valid;

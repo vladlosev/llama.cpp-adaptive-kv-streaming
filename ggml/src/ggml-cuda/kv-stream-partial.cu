@@ -126,6 +126,11 @@ static bool tensor_span(ggml_backend_t backend, const ggml_tensor * t, span & ou
 // Compare touched ranges, not owning buffers: independent tensors may share one allocation.
 static bool overlap(span a, span b) { return a.begin < b.end && b.begin < a.end; }
 
+static bool streamed_pair_available(ggml_type key, ggml_type value, uint32_t width) {
+    if (width == 512) return ggml_cuda_kv_stream_tile_kernel(key,value,2,1,512,512) != nullptr;
+    return (width == 128 || width == 256) && ggml_cuda_kv_stream_kernel(key,value,width) != nullptr;
+}
+
 // Query the same SET_ROWS admission used by the backend; storage alone does not imply a usable KV cache.
 static ggml_kv_stream_capabilities capabilities(ggml_backend_t backend, int32_t key, int32_t value) {
     ggml_kv_stream_capabilities caps;
@@ -188,17 +193,22 @@ static bool supports_common(ggml_backend_t backend, const ggml_tensor * op, bool
             mask->ne[2] != 1 || mask->ne[3] != 1 || mask->nb[0] != 2 ||
             k->ne[1] <= 0 || k->ne[1] > INT32_MAX || mask->nb[1] < size_t(k->ne[1])*2 || mask->nb[1]%2) return false;
     const auto caps = capabilities(backend,k->type,v->type);
-    if (!caps.direct_pair) return false;
+    if (!caps.direct_pair ||
+            !streamed_pair_available(ggml_type(k->type),ggml_type(v->type),uint32_t(k->ne[0]))) return false;
     span ranges[5];
     if (!tensor_span(backend,q,ranges[0]) || !tensor_span(backend,physical_mask,ranges[3]) ||
             !tensor_span(backend,op,ranges[4])) return false;
     if (!segmented && (!tensor_span(backend,k,ranges[1]) || !tensor_span(backend,v,ranges[2]))) return false;
     for (int i : {0,3}) if (overlap(ranges[i],ranges[4])) return false;
     if (!segmented && (overlap(ranges[1],ranges[4]) || overlap(ranges[2],ranges[4]))) return false;
+    // Quantized head-128 rows are only pair-aligned; F16/F32 rows use 16-byte chunks.
+    const int64_t k_align = ggml_is_quantized(k->type) ? 2 : 16;
+    const int64_t v_align = ggml_is_quantized(v->type) ? 2 : 16;
     if (ranges[0].begin%16 || q->nb[1]%16 || q->nb[2]%16 ||
-            k->nb[1]%16 || k->nb[2]%16 || v->nb[1]%16 || v->nb[2]%16) return false;
-    if (!segmented && (ranges[1].begin%16 || ranges[2].begin%16)) return false;
-    if ((k->ne[0] != 256 && k->ne[0] != 512) || v->ne[0] != k->ne[0] ||
+            k->nb[1]%k_align || k->nb[2]%k_align ||
+            v->nb[1]%v_align || v->nb[2]%v_align) return false;
+    if (!segmented && (ranges[1].begin%k_align || ranges[2].begin%v_align)) return false;
+    if ((k->ne[0] != 128 && k->ne[0] != 256 && k->ne[0] != 512) || v->ne[0] != k->ne[0] ||
             q->ne[2] <= 0 || q->ne[2] > 65535 || q->ne[1] > INT32_MAX/(2*k->ne[0])/q->ne[2]) return false;
     float params[3]; std::memcpy(params, op->op_params, sizeof(params));
     if (!std::isfinite(params[0]) || params[0] <= 0 || params[1] != 0 || params[2] != 0) return false;
@@ -289,7 +299,7 @@ static bool page_execute(ggml_backend_t backend, const ggml_tensor * op,
 // Conversion operates on contiguous token-major planes, independently of their logical head/token axes.
 static bool supports_conversion(ggml_backend_t backend, const ggml_tensor * source, const ggml_tensor * destination) {
     if (!source || !destination || destination->type != GGML_TYPE_F16 ||
-            (source->ne[0] != 256 && source->ne[0] != 512) || source->ne[3] != 1) return false;
+            (source->ne[0] != 128 && source->ne[0] != 256 && source->ne[0] != 512) || source->ne[3] != 1) return false;
     const auto caps = capabilities(backend,source->type,source->type);
     if (!caps.k.online_write || !caps.k.convert_f16) return false;
     span src, dst;
@@ -401,12 +411,13 @@ static bool direct(ggml_backend_t backend, const ggml_tensor * op) {
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream())); return true;
 }
 
-static bool prepare_vector_fallbacks(ggml_backend_t backend, int32_t key, int32_t value) {
+static bool prepare_vector_fallbacks(ggml_backend_t backend, int32_t key, int32_t value, uint32_t width = 256) {
     if (!backend || !ggml_backend_is_cuda(backend) || capture_active(backend) ||
+            (width != 128 && width != 256) ||
             key < 0 || key >= GGML_TYPE_COUNT || value < 0 || value >= GGML_TYPE_COUNT) return false;
     auto & ctx=*static_cast<ggml_backend_cuda_context *>(backend->context);
-    static std::atomic<bool> ready[GGML_CUDA_MAX_DEVICES][GGML_TYPE_COUNT][GGML_TYPE_COUNT]{};
-    auto & prepared=ready[ctx.device][key][value];
+    static std::atomic<bool> ready[GGML_CUDA_MAX_DEVICES][2][GGML_TYPE_COUNT][GGML_TYPE_COUNT]{};
+    auto & prepared=ready[ctx.device][width == 128 ? 0 : 1][key][value];
     if (prepared.load(std::memory_order_acquire)) return true;
     ggml_cuda_set_device(ctx.device);
     const auto initialize=[&](const void * kernel) {
@@ -414,20 +425,22 @@ static bool prepare_vector_fallbacks(ggml_backend_t backend, int32_t key, int32_
         cudaFuncAttributes attributes{};
         const auto status=cudaFuncGetAttributes(&attributes,kernel);
         if (status == cudaSuccess) return true;
-        GGML_LOG_ERROR("CUDA vector attention preflight failed: K=%s V=%s: %s\n",
-            ggml_type_name(ggml_type(key)),ggml_type_name(ggml_type(value)),cudaGetErrorString(status));
+        GGML_LOG_ERROR("CUDA vector attention preflight failed: K=%s V=%s width=%u: %s\n",
+            ggml_type_name(ggml_type(key)),ggml_type_name(ggml_type(value)),width,cudaGetErrorString(status));
         (void) cudaGetLastError();
         return false;
     };
     for (uint32_t queries : {1u,2u}) {
         if (!initialize((const void *) ggml_cuda_kv_stream_vector_kernel(key == GGML_TYPE_F32 ? GGML_TYPE_F16 : ggml_type(key),
-                value == GGML_TYPE_F32 ? GGML_TYPE_F16 : ggml_type(value),queries))) return false;
+                value == GGML_TYPE_F32 ? GGML_TYPE_F16 : ggml_type(value),queries,width))) return false;
         for (bool compact : {false,true}) {
-            if (!initialize((const void *) ggml_cuda_kv_stream_resume_kernel(ggml_type(key),ggml_type(value),queries,compact)) ||
-                    !initialize((const void *) ggml_cuda_kv_stream_resume_aligned_kernel(ggml_type(key),ggml_type(value),queries,compact))) return false;
+            if (!initialize((const void *) ggml_cuda_kv_stream_resume_kernel(ggml_type(key),ggml_type(value),queries,compact,width)) ||
+                    !initialize((const void *) ggml_cuda_kv_stream_resume_aligned_kernel(ggml_type(key),ggml_type(value),queries,compact,width))) return false;
         }
     }
-    if (!initialize(ggml_cuda_fattn_combine_results_kernel<256>())) return false;
+    const void * combine = width == 128 ? ggml_cuda_fattn_combine_results_kernel<128>() :
+        ggml_cuda_fattn_combine_results_kernel<256>();
+    if (!initialize(combine)) return false;
     prepared.store(true,std::memory_order_release);
     return true;
 }
@@ -440,14 +453,14 @@ static bool resume_plan_dimension(
     if (!backend || !ggml_backend_is_cuda(backend) || capture_active(backend) ||
             key < 0 || key >= GGML_TYPE_COUNT || value < 0 || value >= GGML_TYPE_COUNT ||
             !heads || !kv_heads || heads%kv_heads || heads > 65535 ||
-            (width != 256 && width != 512) || !queries || queries > INT32_MAX || !tokens || tokens > size_t(INT32_MAX)-255 ||
-            !ggml_cuda_kv_stream_kernel(ggml_type(key),ggml_type(value))) return false;
+            (width != 128 && width != 256 && width != 512) || !queries || queries > INT32_MAX || !tokens || tokens > size_t(INT32_MAX)-255 ||
+            !streamed_pair_available(ggml_type(key),ggml_type(value),width)) return false;
     auto & ctx = *static_cast<ggml_backend_cuda_context *>(backend->context);
     ggml_cuda_set_device(ctx.device);
     const auto & device = ggml_cuda_info().devices[ctx.device];
     const int compiled_arch = ggml_cuda_highest_compiled_arch(device.cc);
     if (compiled_arch < 0) return false;
-    if (width == 256 && !prepare_vector_fallbacks(backend,key,value)) return false;
+    if ((width == 128 || width == 256) && !prepare_vector_fallbacks(backend,key,value,width)) return false;
     // The wrapper admits the baseline; stock still chooses the executable family.
     ggml_tensor q{}, k{}, v{}, mask{}, op{};
     q.type = GGML_TYPE_F32; k.type = ggml_type(key); v.type = ggml_type(value); mask.type = GGML_TYPE_F16;
@@ -472,15 +485,15 @@ static bool resume_plan_dimension(
     if (family == kernel_family::tile) return ggml_cuda_kv_stream_tile_plan(
         ctx,ggml_type(key),ggml_type(value),heads,kv_heads,queries,tokens,output,width);
     if (family == kernel_family::mma) return ggml_cuda_flash_attn_ext_mma_f16_resume_plan(ctx,&op,output);
-    if (width != 256) return false;
+    if (width != 128 && width != 256) return false;
     auto native=ggml_cuda_kv_stream_vector_kernel(key == GGML_TYPE_F32 ? GGML_TYPE_F16 : ggml_type(key),
-        value == GGML_TYPE_F32 ? GGML_TYPE_F16 : ggml_type(value),queries);
-    auto resumed=ggml_cuda_kv_stream_resume_kernel(ggml_type(key),ggml_type(value),queries);
+        value == GGML_TYPE_F32 ? GGML_TYPE_F16 : ggml_type(value),queries,width);
+    auto resumed=ggml_cuda_kv_stream_resume_kernel(ggml_type(key),ggml_type(value),queries,false,width);
     if (!native || !resumed ||
             ggml_cuda_kv_stream_attention_select(device.cc,queries,ggml_type(key),ggml_type(value)) == ggml_cuda_kv_stream_attention_path::none ||
             family != kernel_family::vector) return false;
     const ggml_cuda_fattn_plan_key cache_key{ctx.device,device.cc,compiled_arch,device.nsm,device.warp_size,device.smpbo,
-        key,value,heads,kv_heads,queries,uint32_t(tokens),0,uint32_t(kernel_family::vector),true,false};
+        key,value,heads,kv_heads,queries,uint32_t(tokens),0,uint32_t(kernel_family::vector),true,false,width,width};
     static thread_local ggml_cuda_fattn_plan_cache<ggml_kv_stream_resume_plan> cache;
     if (cache.find(cache_key,output)) return true;
     int occupancy = 0;
@@ -504,7 +517,7 @@ static bool resume_plan_dimension(
     ggml_kv_stream_resume_plan next;
     if (!ggml_kv_stream_resume_layout_make(
             heads,queries,uint32_t(splits),
-            ggml_cuda_kv_stream_vector_values_per_thread(ggml_type(value),compiled_arch),next)) return false;
+            ggml_cuda_kv_stream_vector_values_per_thread(ggml_type(value),compiled_arch,width),next,width)) return false;
     next.tokens = tokens;
     cache.store(cache_key,next);
     output = next;
@@ -518,12 +531,13 @@ static bool resume_plan(ggml_backend_t backend, int32_t key, int32_t value,
 }
 
 static bool resume_plan_valid(const ggml_kv_stream_resume_plan & plan, ggml_type value, int compiled_arch) {
-    if (plan.resume_resident || plan.span_resume) return false;
+    if (plan.resume_resident || plan.span_resume || plan.head_dim_k != plan.head_dim_v ||
+            (plan.head_dim_k != 128 && plan.head_dim_k != 256)) return false;
     for (auto item : plan.kernel_config) if (item) return false;
+    const uint32_t values = ggml_cuda_kv_stream_vector_values_per_thread(value,compiled_arch,plan.head_dim_k);
     ggml_kv_stream_resume_plan checked;
-    return plan.tokens && ggml_kv_stream_resume_layout_make(
-        plan.heads,plan.queries,plan.splits,
-        ggml_cuda_kv_stream_vector_values_per_thread(value,compiled_arch),checked) &&
+    return values && plan.tokens && ggml_kv_stream_resume_layout_make(
+        plan.heads,plan.queries,plan.splits,values,checked,plan.head_dim_k) &&
         checked.bytes == plan.bytes && checked.state_bytes == plan.state_bytes &&
         checked.partial_offset == plan.partial_offset && checked.meta_offset == plan.meta_offset &&
         checked.values_per_thread == plan.values_per_thread;
@@ -539,8 +553,10 @@ static bool resume_common(
     auto & ctx = *static_cast<ggml_backend_cuda_context *>(backend->context);
     const int compiled_arch = ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[ctx.device].cc);
     if (q->ne[1] != plan.queries || q->ne[2] != plan.heads ||
+            plan.head_dim_k != plan.head_dim_v ||
+            k->ne[0] != int64_t(plan.head_dim_k) || v->ne[0] != int64_t(plan.head_dim_v) ||
             compiled_arch < 0 || !resume_plan_valid(plan,v->type,compiled_arch)) return false;
-    kernel = ggml_cuda_kv_stream_resume_kernel(k->type,v->type,plan.queries,op->src[5] != nullptr);
+    kernel = ggml_cuda_kv_stream_resume_kernel(k->type,v->type,plan.queries,op->src[5] != nullptr,plan.head_dim_k);
     base = uintptr_t(ggml_backend_buffer_get_base(workspace));
     const size_t capacity = ggml_backend_buffer_get_size(workspace);
     if (!kernel || !base || base%128 || base > UINTPTR_MAX-capacity || capacity < plan.bytes ||
@@ -573,8 +589,10 @@ static bool resume_launch(
     }
     const auto * q = op->src[0];
     const auto * m = op->src[3];
-    if (k.type != op->src[1]->type || v.type != op->src[2]->type ||
-            k.ne[0] != 256 || v.ne[0] != 256 || k.ne[1] <= 0 || v.ne[1] != k.ne[1] ||
+    const uint32_t width = plan.head_dim_k;
+    if (width != plan.head_dim_v || (width != 128 && width != 256) || q->ne[0] != int64_t(width) ||
+            k.type != op->src[1]->type || v.type != op->src[2]->type ||
+            k.ne[0] != int64_t(width) || v.ne[0] != int64_t(width) || k.ne[1] <= 0 || v.ne[1] != k.ne[1] ||
             k.ne[2] != op->src[1]->ne[2] || v.ne[2] != k.ne[2] ||
             size_t(k.ne[1]) > plan.tokens-first ||
             last != (first+size_t(k.ne[1]) == plan.tokens) ||
@@ -590,9 +608,9 @@ static bool resume_launch(
     ggml_cuda_kernel_launch(kernel,launch,
         static_cast<const char *>(q->data),static_cast<const char *>(k.data),static_cast<const char *>(v.data),static_cast<const char *>(m->data),
         (const char *) nullptr,(const int *) nullptr,partials,meta,scale,0.0f,1.0f,1.0f,uint32_t(1),0.0f,
-        int32_t(256),init_fastdiv_values(plan.queries),int32_t(q->ne[2]),int32_t(1),
+        int32_t(width),init_fastdiv_values(plan.queries),int32_t(q->ne[2]),int32_t(1),
         int32_t(q->nb[1]),int32_t(q->nb[2]),int32_t(q->nb[3]),
-        int32_t(256),int32_t(mask_tokens),int32_t(k.ne[2]),int32_t(1),
+        int32_t(width),int32_t(mask_tokens),int32_t(k.ne[2]),int32_t(1),
         int32_t(k.nb[1]),int32_t(k.nb[2]),int64_t(k.nb[3]),
         int32_t(v.nb[1]),int32_t(v.nb[2]),int64_t(v.nb[3]),
         int32_t(m->ne[1]),int32_t(1),int32_t(1),
@@ -603,9 +621,13 @@ static bool resume_launch(
     if (last) {
         if (plan.splits > 1) {
             const ggml_cuda_kernel_launch_params combine(
-                {plan.queries,plan.heads,1},{256,1,1},plan.splits*sizeof(float2),ctx.stream());
-            launch_fattn_combine_results<256>(combine, partials, meta,
-                static_cast<float *>(op->data), int(plan.splits));
+                {plan.queries,plan.heads,1},{width,1,1},plan.splits*sizeof(float2),ctx.stream());
+            if (width == 128)
+                launch_fattn_combine_results<128>(combine, partials, meta,
+                    static_cast<float *>(op->data), int(plan.splits));
+            else
+                launch_fattn_combine_results<256>(combine, partials, meta,
+                    static_cast<float *>(op->data), int(plan.splits));
         } else {
             CUDA_CHECK(cudaMemcpyAsync(
                 op->data,partials,ggml_nbytes(op),cudaMemcpyDeviceToDevice,ctx.stream()));
@@ -621,15 +643,17 @@ static bool resume_span_launch(
         const ggml_tensor & k, const ggml_tensor & v,
         ggml_backend_buffer_t workspace, const ggml_kv_stream_resume_plan & plan,
         ggml_kv_resume_kernel_t guarded, size_t first, size_t mask_tokens, bool last) {
-    if (!guarded || k.type != op->src[1]->type || v.type != op->src[2]->type ||
-            k.ne[0] != 256 || v.ne[0] != 256 || k.ne[1] <= 0 || v.ne[1] != k.ne[1] ||
+    const uint32_t width = plan.head_dim_k;
+    if (!guarded || plan.head_dim_v != width || (width != 128 && width != 256) ||
+            k.type != op->src[1]->type || v.type != op->src[2]->type ||
+            k.ne[0] != int64_t(width) || v.ne[0] != int64_t(width) || k.ne[1] <= 0 || v.ne[1] != k.ne[1] ||
             k.ne[2] != op->src[1]->ne[2] || v.ne[2] != k.ne[2] || first >= plan.tokens ||
             size_t(k.ne[1]) > plan.tokens-first || last != (first+size_t(k.ne[1]) == plan.tokens) ||
             mask_tokens < plan.tokens || mask_tokens > INT32_MAX) return false;
     const size_t tokens=size_t(k.ne[1]);
     const size_t bulk=ggml_cuda_kv_stream_vector_bulk_tokens(first,tokens);
     if (!bulk) return resume_launch(backend,op,k,v,workspace,plan,guarded,first,mask_tokens,last);
-    auto aligned=ggml_cuda_kv_stream_resume_aligned_kernel(k.type,v.type,plan.queries,op->src[5] != nullptr);
+    auto aligned=ggml_cuda_kv_stream_resume_aligned_kernel(k.type,v.type,plan.queries,op->src[5] != nullptr,width);
     if (!aligned) return false;
     ggml_tensor bulk_k=k, bulk_v=v;
     bulk_k.ne[1]=bulk_v.ne[1]=int64_t(bulk);
@@ -931,7 +955,7 @@ static plan_status describe_streamed(ggml_backend_t backend, const ggml_tensor *
     const auto family = ggml_cuda_flash_attn_ext_kernel_family(ctx.device, op);
     if (family == kernel_family::none) return plan_status::stock_unavailable;
     if (!op->src[3] || op->src[4] || ggml_get_op_params_i32(op,4) != 0 ||
-            (metadata.head_dim_k != 256 && metadata.head_dim_k != 512) || metadata.head_dim_v != metadata.head_dim_k ||
+            (metadata.head_dim_k != 128 && metadata.head_dim_k != 256 && metadata.head_dim_k != 512) || metadata.head_dim_v != metadata.head_dim_k ||
             (metadata.queries > 8 && family != kernel_family::mma &&
                 !(family == kernel_family::tile && metadata.head_dim_k == 512))) return plan_status::unsupported_geometry;
     if (op->src[3]->nb[1] < size_t(op->src[1]->ne[1])*sizeof(half) || op->src[3]->nb[1]%sizeof(half))
@@ -941,10 +965,16 @@ static plan_status describe_streamed(ggml_backend_t backend, const ggml_tensor *
     // Live entry points already checked these same immutable tensors; metadata-only queries must do it here.
     if (!metadata_checked) {
         const auto * q = op->src[0], * k = op->src[1], * v = op->src[2];
-        if (q->nb[1]%16 || q->nb[2]%16 || k->nb[1]%16 || k->nb[2]%16 || v->nb[1]%16 || v->nb[2]%16 ||
+        const int64_t k_align = ggml_is_quantized(k->type) ? 2 : 16;
+        const int64_t v_align = ggml_is_quantized(v->type) ? 2 : 16;
+        if (q->nb[1]%16 || q->nb[2]%16 ||
+                k->nb[1]%k_align || k->nb[2]%k_align ||
+                v->nb[1]%v_align || v->nb[2]%v_align ||
                 q->ne[2] > 65535 || q->ne[1] > INT32_MAX/(2*metadata.head_dim_k)/q->ne[2]) return plan_status::unsupported_geometry;
         const auto caps = capabilities(backend, k->type, v->type);
-        if (!caps.direct_pair) return plan_status::missing_streamed_implementation;
+        if (!caps.direct_pair ||
+                !streamed_pair_available(ggml_type(metadata.type_k),ggml_type(metadata.type_v),uint32_t(metadata.head_dim_k)))
+            return plan_status::missing_streamed_implementation;
         auto packed = *op->src[3];
         for (int i = 1; i < 4; ++i) {
             if (size_t(packed.ne[i-1]) > SIZE_MAX/packed.nb[i-1]) return plan_status::overflow;
@@ -955,14 +985,15 @@ static plan_status describe_streamed(ggml_backend_t backend, const ggml_tensor *
         if (ggml_kv_stream_attention_validate(&logical, {metadata.head_dim_k,metadata.head_dim_v,256,256,128}, caps, size_t(k->ne[1]), checked).status !=
                 ggml_kv_stream_status::success) return plan_status::unsupported_geometry;
     }
-    if (metadata.head_dim_k == 256 && family != kernel_family::tile && metadata.queries <= 2 && ggml_cuda_kv_stream_attention_select(ggml_cuda_info().devices[ctx.device].cc,
+    if ((metadata.head_dim_k == 128 || metadata.head_dim_k == 256) && family != kernel_family::tile && metadata.queries <= 2 && ggml_cuda_kv_stream_attention_select(ggml_cuda_info().devices[ctx.device].cc,
             uint32_t(metadata.queries), ggml_type(metadata.type_k), ggml_type(metadata.type_v)) == ggml_cuda_kv_stream_attention_path::none)
         return plan_status::missing_streamed_implementation;
     streamed_plan next;
     ggml_cuda_kv_stream_workspace_requirements requirements{true, 0, 0, 128, 0, true, true};
     if (family == kernel_family::vector) {
-        if (!resume_plan(backend, metadata.type_k, metadata.type_v, uint32_t(metadata.query_heads),
-                uint32_t(metadata.kv_heads), uint32_t(metadata.queries), view.active_tokens, next.resume))
+        if (!resume_plan_dimension(backend, metadata.type_k, metadata.type_v, uint32_t(metadata.query_heads),
+                uint32_t(metadata.kv_heads), uint32_t(metadata.queries), view.active_tokens, next.resume,
+                uint32_t(metadata.head_dim_k)))
             return plan_status::missing_streamed_implementation;
         requirements.scratch_bytes = next.resume.bytes;
     } else if (family == kernel_family::tile) {
@@ -1002,7 +1033,8 @@ static bool spans_workspace(
 static bool convert_mma_rows(
         ggml_backend_t backend, const ggml_tensor * source, ggml_tensor * destination) {
     if (!backend || !ggml_backend_is_cuda(backend) || !source || !destination ||
-            destination->type != GGML_TYPE_F16 || (source->ne[0] != 256 && source->ne[0] != 512) ||
+            destination->type != GGML_TYPE_F16 ||
+            (source->ne[0] != 128 && source->ne[0] != 256 && source->ne[0] != 512) ||
             source->ne[1] <= 0 || source->ne[1] > INT_MAX || source->ne[2] != 1 || source->ne[3] != 1 ||
             destination->ne[0] != source->ne[0] || destination->ne[1] != source->ne[1] ||
             destination->ne[2] != 1 || destination->ne[3] != 1) return false;
@@ -1025,6 +1057,7 @@ static bool prepared_resume_spans(ggml_backend_t backend, const ggml_tensor * op
     ggml_kv_stream_resume_plan decoded_plan;
     if (!resume_plan_dimension(backend,GGML_TYPE_F16,GGML_TYPE_F16,plan.heads,uint32_t(view.shape.heads),
             plan.queries,plan.tokens,decoded_plan,plan.head_dim_k) ||
+            decoded_plan.head_dim_k != plan.head_dim_k || decoded_plan.head_dim_v != plan.head_dim_v ||
             decoded_plan.bytes != plan.bytes || decoded_plan.state_bytes != plan.state_bytes ||
             decoded_plan.splits != plan.splits || decoded_plan.partial_offset != plan.partial_offset ||
             decoded_plan.meta_offset != plan.meta_offset || decoded_plan.values_per_thread != plan.values_per_thread ||
@@ -1101,8 +1134,8 @@ static bool mma_workspace_for_queries_dimension(ggml_backend_t backend, int32_t 
     if (!backend || !ggml_backend_is_cuda(backend) || capture_active(backend) ||
             key < 0 || key >= GGML_TYPE_COUNT || value < 0 || value >= GGML_TYPE_COUNT ||
             !heads || heads > 65535 || !kv_heads || kv_heads > heads || heads%kv_heads ||
-            (width != 256 && width != 512) || !queries || (queries > 16 && !prefill) || !tokens || tokens > INT32_MAX ||
-            !spans || spans > 3 || !ggml_cuda_kv_stream_kernel(ggml_type(key),ggml_type(value))) return false;
+            (width != 128 && width != 256 && width != 512) || !queries || (queries > 16 && !prefill) || !tokens || tokens > INT32_MAX ||
+            !spans || spans > 3 || !streamed_pair_available(ggml_type(key),ggml_type(value),width)) return false;
     ggml_tensor q={},k={},v={},mask={},op={};
     q.type=GGML_TYPE_F32;
     q.ne[0]=width; q.ne[1]=queries; q.ne[2]=heads; q.ne[3]=1;
@@ -1129,7 +1162,8 @@ static bool mma_workspace_for_queries_dimension(ggml_backend_t backend, int32_t 
     std::memcpy(op.op_params,&scale,sizeof(scale));
     auto & ctx=*static_cast<ggml_backend_cuda_context *>(backend->context);
     ggml_cuda_set_device(ctx.device);
-    if (width == 512 && ggml_cuda_flash_attn_ext_kernel_family(ctx.device,&op) == kernel_family::tile) {
+    const auto family=ggml_cuda_flash_attn_ext_kernel_family(ctx.device,&op);
+    if (width == 512 && family == kernel_family::tile) {
         if (prefill) return ggml_cuda_kv_stream_tile_prefill_bound(ctx,ggml_type(key),ggml_type(value),
             heads,kv_heads,queries,tokens,width,bytes);
         ggml_kv_stream_resume_plan plan;
@@ -1138,7 +1172,6 @@ static bool mma_workspace_for_queries_dimension(ggml_backend_t backend, int32_t 
     }
     if (prefill) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        const auto family=ggml_cuda_flash_attn_ext_kernel_family(ctx.device,&op);
         if (family == kernel_family::mma) {
             size_t required = 0;
             if (!ggml_cuda_flash_attn_ext_mma_prefill_bound(ctx,&op,required,true)) return false;
@@ -1163,6 +1196,11 @@ static bool mma_workspace_for_queries_dimension(ggml_backend_t backend, int32_t 
 #else
         return false;
 #endif
+    }
+    if (family != kernel_family::mma) {
+        ggml_kv_stream_resume_plan plan;
+        if (!resume_plan_dimension(backend,key,value,heads,kv_heads,queries,tokens,plan,width)) return false;
+        bytes=plan.bytes; return true;
     }
     size_t required=0;
     // Load both layouts before the arena fills VRAM; short verification batches can select either kernel.
@@ -1205,8 +1243,8 @@ static bool mma_workspace(ggml_backend_t backend, int32_t key, int32_t value,
 // Admit only implemented cache geometry; old requests keep their existing quote path.
 static bool geometry_valid(const ggml_kv_stream_attention_request & request) {
     const auto & shape=request.shape;
-    return (shape.head_dim_k == 256 || shape.head_dim_k == 512) && shape.head_dim_v == shape.head_dim_k &&
-        shape.page_tokens == 256 && shape.alignment == 128;
+    return (shape.head_dim_k == 128 || shape.head_dim_k == 256 || shape.head_dim_k == 512) &&
+        shape.head_dim_v == shape.head_dim_k && shape.page_tokens == 256 && shape.alignment == 128;
 }
 
 static bool geometry_resume_plan(ggml_backend_t backend, const ggml_kv_stream_attention_request & request,
@@ -1229,10 +1267,11 @@ static bool geometry_workspace(ggml_backend_t backend, const ggml_kv_stream_atte
     const auto & shape=request.shape;
     if (kind == ggml_kv_stream_workspace_kind::prefill)
         return mma_workspace_for_queries_dimension(backend,shape.type_k,shape.type_v,request.query_heads,
-            uint32_t(shape.heads),request.query_tokens,request.tokens,request.spans,output,true,512);
+            uint32_t(shape.heads),request.query_tokens,request.tokens,request.spans,output,true,uint32_t(shape.head_dim_k));
     if (kind == ggml_kv_stream_workspace_kind::prefill_mask_bounds) {
         ggml_kv_stream_resume_plan plan;
-        if (!geometry_resume_plan(backend,request,plan) || (plan.kernel_config[0] != 2 && plan.kernel_config[0] != 1)) return false;
+        if (!geometry_resume_plan(backend,request,plan) ||
+                (plan.kernel_config[0] != 2 && plan.kernel_config[0] != 1 && plan.kernel_config[0] != 0)) return false;
         output=0; return true;
     }
     if ((kind != ggml_kv_stream_workspace_kind::decode && kind != ggml_kv_stream_workspace_kind::mma) ||
@@ -1246,14 +1285,27 @@ static bool geometry_workspace(ggml_backend_t backend, const ggml_kv_stream_atte
         if (!ggml_kv_stream_workspace_query(&legacy,backend,lower,kind,required)) return false;
         first=9;
     }
+    const uint32_t width=uint32_t(shape.head_dim_k);
     for (uint32_t queries=first;queries<=request.query_tokens;++queries) {
         ggml_kv_stream_resume_plan plan;
-        size_t ordinary=0;
         if (!resume_plan_dimension(backend,shape.type_k,shape.type_v,request.query_heads,uint32_t(shape.heads),
-                queries,request.tokens,plan,uint32_t(shape.head_dim_k)) ||
-                !mma_workspace_for_queries_dimension(backend,shape.type_k,shape.type_v,request.query_heads,
-                    uint32_t(shape.heads),queries,request.tokens,request.spans,ordinary,false,uint32_t(shape.head_dim_k))) return false;
-        required=std::max(required,std::max(plan.bytes,ordinary));
+                queries,request.tokens,plan,width)) return false;
+        required=std::max(required,plan.bytes);
+        if (plan.kernel_config[0] == 2 || (plan.kernel_config[0] == 1 && width == 512)) {
+            size_t ordinary=0;
+            if (!mma_workspace_for_queries_dimension(backend,shape.type_k,shape.type_v,request.query_heads,
+                    uint32_t(shape.heads),queries,request.tokens,request.spans,ordinary,false,width)) return false;
+            required=std::max(required,ordinary);
+        }
+        // MTP can end inside a vector tile even when the context capacity is page-aligned.
+        if (queries == 1 && plan.kernel_config[0] == 0) {
+            ggml_kv_stream_layout tail;
+            if (ggml_kv_stream_layout_make(shape,128,tail).status != ggml_kv_stream_status::success ||
+                    plan.bytes > SIZE_MAX-127) return false;
+            const size_t offset=(plan.bytes+127)/128*128;
+            if (tail.bytes > SIZE_MAX-offset) return false;
+            required=std::max(required,offset+tail.bytes);
+        }
     }
     if (!required) return false;
     output=required; return true;

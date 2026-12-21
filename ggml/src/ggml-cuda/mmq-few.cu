@@ -4,6 +4,8 @@
 #include "common-float.cuh"
 #include "common-math.cuh"
 #include "mmq-few.cuh"
+
+#include "../ggml-backend-operator-workspace.h"
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
@@ -12,6 +14,10 @@
 #include "vecdotq.cuh"
 
 #include <type_traits>
+
+bool ggml_cuda_mmq_few_workspace_plan(const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, const ggml_tensor * dst, int cc,
+        ggml_backend_operator_workspace & output);
 
 // mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
 #if !defined(GGML_USE_MUSA)
@@ -1758,6 +1764,77 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
 
+bool ggml_cuda_mmq_few_workspace_plan(const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, const ggml_tensor * dst, const int cc,
+        ggml_backend_operator_workspace & output) {
+    auto product = [](size_t & value, const size_t factor) {
+        if (factor && value > SIZE_MAX / factor) return false;
+        value *= factor;
+        return true;
+    };
+    auto add = [](ggml_backend_operator_workspace & plan, const size_t count, const size_t element) {
+        if (element && count > SIZE_MAX / element) return false;
+        return ggml_backend_operator_workspace_add(plan, count * element);
+    };
+    if (!src0 || !src1 || !dst || src0->ne[0] <= 0 || src0->ne[0] % QK_K) return false;
+    ggml_backend_operator_workspace next;
+    const size_t nunits = size_t(src0->ne[0] / QK_K);
+    const int64_t ne11 = ids ? ids->ne[1] : src1->ne[1];
+    if (ne11 <= 0) return false;
+    if (mmq_few_use_wmma(cc)) {
+        if (ids || ne11 > MMQ_FEW_WMMA_NCOLS || src1->ne[2] <= 0 || src1->ne[3] <= 0) return false;
+        size_t count = nunits;
+        for (const size_t factor : {size_t(src1->ne[2]), size_t(src1->ne[3]), size_t(MMQ_FEW_WMMA_Q8_1_INT4)}) {
+            if (!product(count, factor)) return false;
+        }
+        if (!add(next, count, sizeof(int4))) return false;
+    } else if (ids) {
+        if (ids->ne[0] <= 0 || ids->ne[2] != 1 || ids->ne[3] != 1 || src0->ne[2] <= 0) return false;
+        const int64_t n_expert_used = ids->ne[0];
+        const int64_t n_tokens = ids->ne[1];
+        if (n_tokens <= 0 || n_expert_used > INT64_MAX / n_tokens) return false;
+        const int64_t nentries = n_tokens * n_expert_used;
+        const int64_t nused = std::min<int64_t>(src0->ne[2], nentries);
+        int64_t npairs = nused + (nentries - nused) / MMQ_FEW_NCOLS;
+        if (!quantize_mmq_few_id_use_hash(src0->ne[2], n_expert_used, n_tokens)) {
+            if (n_tokens > INT64_MAX - (MMQ_FEW_NCOLS - 1)) return false;
+            const int64_t per_expert = (n_tokens + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+            if (per_expert && src0->ne[2] > INT64_MAX / per_expert) return false;
+            npairs = std::min<int64_t>(npairs, src0->ne[2] * per_expert);
+        }
+        if (npairs <= 0) return false;
+        size_t pairs = size_t(npairs);
+        if (!product(pairs, MMQ_FEW_PAIR_INTS) || !add(next, pairs, sizeof(int))) return false;
+        size_t src1_q = size_t(npairs);
+        for (const size_t factor : {nunits, size_t(MMQ_FEW_Q8_1_INT4)}) {
+            if (!product(src1_q, factor)) return false;
+        }
+        if (!add(next, src1_q, sizeof(int4))) return false;
+    } else {
+        const int64_t ncg = (ne11 + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+        if (ncg <= 0 || ncg > MMQ_FEW_MAX_NCG || src1->ne[2] <= 0 || src1->ne[3] <= 0) return false;
+        size_t count = nunits;
+        for (const size_t factor : {size_t(src1->ne[2]), size_t(src1->ne[3]), size_t(ncg)}) {
+            if (!product(count, factor)) return false;
+        }
+        if (src0->type == GGML_TYPE_F8_E4M3) {
+            if (!product(count, MMQ_FEW_F16_INT4) || !add(next, count, sizeof(int4))) return false;
+        } else if (src0->type == GGML_TYPE_NVFP4 &&
+                mmq_few_use_fp4(src0->type, ggml_prec_get_src(dst, 1), cc)) {
+            if (!product(count, MMQ_FEW_FP4_INT4) || !add(next, count, sizeof(int4))) return false;
+            size_t scales = size_t(ncg);
+            for (const size_t factor : {size_t(src1->ne[2]), size_t(src1->ne[3]), size_t(MMQ_FEW_NCOLS)}) {
+                if (!product(scales, factor)) return false;
+            }
+            if (!add(next, scales, sizeof(float))) return false;
+        } else {
+            if (!product(count, MMQ_FEW_Q8_1_INT4) || !add(next, count, sizeof(int4))) return false;
+        }
+    }
+    output = next;
+    return true;
+}
+
 #else // !defined(GGML_USE_MUSA)
 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
@@ -1768,6 +1845,13 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     GGML_UNUSED_VARS(src0, src1, ids, dst, cc);
+    return false;
+}
+
+bool ggml_cuda_mmq_few_workspace_plan(const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, const ggml_tensor * dst, const int cc,
+        ggml_backend_operator_workspace & output) {
+    GGML_UNUSED_VARS(src0, src1, ids, dst, cc, output);
     return false;
 }
 

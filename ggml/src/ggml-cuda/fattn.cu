@@ -1064,14 +1064,14 @@ static bool mma_span_launch_make_dimension(
     const auto * mask = dst->src[3];
     if (!q || !k || !v || !mask || dst->src[4] ||
             q->type != GGML_TYPE_F32 ||
-            !ggml_cuda_kv_stream_kernel(k->type,v->type) ||
+            !ggml_cuda_kv_stream_kernel(k->type,v->type,uint32_t(DKQ)) ||
             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
             dst->ne[0] != DV || dst->ne[1] != q->ne[2] || dst->ne[2] != q->ne[1] || dst->ne[3] != 1 ||
             q->ne[0] != DKQ || v->ne[0] != DV ||
             k->ne[0] != DKQ || q->ne[1] < 1 || q->ne[1] > INT32_MAX ||
             k->ne[2] <= 0 || v->ne[2] != k->ne[2] || q->ne[2] <= 0 || q->ne[2] > 65535 ||
             q->ne[2]%k->ne[2] ||
-            (q->ne[2]/k->ne[2] != 2 && q->ne[2]/k->ne[2] != 6 && q->ne[2]/k->ne[2] != 8) ||
+            (q->ne[2]/k->ne[2] != 2 && q->ne[2]/k->ne[2] != 6 && q->ne[2]/k->ne[2] != 8 && q->ne[2]/k->ne[2] != 16) ||
             q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
             k->ne[1] != v->ne[1] || k->ne[1] <= 0 || k->ne[1] > INT_MAX ||
             mask->type != GGML_TYPE_F16 || mask->ne[0] < k->ne[1] ||
@@ -1181,7 +1181,7 @@ static bool mma_span_launch_make_dimension(
     const void * spanned = DKQ == 512 ? reinterpret_cast<const void *>(ggml_cuda_kv_stream_mma_runtime_kernel(
         k->type,v->type,uint32_t(ncols1),uint32_t(ncols2),resumable,next.dense_strided)) :
         reinterpret_cast<const void *>(ggml_cuda_kv_stream_mma_kernel(k->type,v->type,
-            uint32_t(ncols1),uint32_t(ncols2),resumable,next.dense_strided));
+            uint32_t(ncols1),uint32_t(ncols2),resumable,next.dense_strided,uint32_t(DKQ),uint32_t(DV)));
     if (!spanned) {
         if (failure) *failure=status::missing_streamed_implementation;
         return false;
@@ -1295,6 +1295,8 @@ static bool mma_span_launch_make(ggml_backend_cuda_context & ctx, const ggml_ten
         return mma_span_launch_make_dimension<512,512>(ctx,dst,span_count,output,failure,resumable);
     if (dk == 256 && dv == 256)
         return mma_span_launch_make_dimension<256,256>(ctx,dst,span_count,output,failure,resumable);
+    if (dk == 128 && dv == 128)
+        return mma_span_launch_make_dimension<128,128>(ctx,dst,span_count,output,failure,resumable);
     if (failure) *failure=ggml_cuda_kv_stream_plan_status::unsupported_geometry;
     return false;
 }
@@ -1396,7 +1398,8 @@ static bool ggml_cuda_flash_attn_ext_mma_f16_spans_case(
             ncols1,ncols2,plan.resumable,plan.dense_strided);
         if (!runtime) return false;
     } else {
-        kernel=ggml_cuda_kv_stream_mma_kernel(dst->src[1]->type,dst->src[2]->type,ncols1,ncols2,plan.resumable,plan.dense_strided);
+        kernel=ggml_cuda_kv_stream_mma_kernel(dst->src[1]->type,dst->src[2]->type,ncols1,ncols2,
+            plan.resumable,plan.dense_strided,uint32_t(DKQ),uint32_t(DV));
         if (!kernel) return false;
     }
     auto * device_spans = static_cast<ggml_cuda_kv_span *>(workspace);
@@ -1527,8 +1530,9 @@ static bool ggml_cuda_flash_attn_ext_mma_f16_spans_case(
 static bool mma_span_launch_selected(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_cuda_kv_span * spans, size_t count, void * workspace, const mma_span_launch & plan,
         ggml_cuda_fattn_mma_resume_control control = {}) {
-#define LAUNCH(C1,C2) if (plan.ncols1 == C1 && plan.ncols2 == C2) return dst->ne[0] == 512 ? \
-    ggml_cuda_flash_attn_ext_mma_f16_spans_case<512,512,C1,C2>(ctx,dst,spans,count,workspace,plan,control) : \
+#define LAUNCH(C1,C2) if (plan.ncols1 == C1 && plan.ncols2 == C2) return \
+    dst->ne[0] == 512 ? ggml_cuda_flash_attn_ext_mma_f16_spans_case<512,512,C1,C2>(ctx,dst,spans,count,workspace,plan,control) : \
+    dst->ne[0] == 128 ? ggml_cuda_flash_attn_ext_mma_f16_spans_case<128,128,C1,C2>(ctx,dst,spans,count,workspace,plan,control) : \
     ggml_cuda_flash_attn_ext_mma_f16_spans_case<256,256,C1,C2>(ctx,dst,spans,count,workspace,plan,control);
     LAUNCH(1,8) LAUNCH(2,8) LAUNCH(4,8) LAUNCH(8,8) LAUNCH(4,2) LAUNCH(8,2)
 #undef LAUNCH
@@ -1580,7 +1584,8 @@ bool ggml_cuda_flash_attn_ext_mma_f16_resume(
     const size_t tile=ggml_cuda_fattn_mma_get_nbatch_fa(k->ne[0],v->ne[0],plan.ncols1*plan.ncols2,cc);
     if (active < size_t(dst->src[0]->ne[1]) || !ggml_cuda_fattn_mma_resume_wave_validate(
             spans,count,active,size_t(k->ne[1]),tile,first,end,k->ne[2],
-            ggml_row_size(k->type,k->ne[0]),ggml_row_size(v->type,v->ne[0]))) return false;
+            ggml_row_size(k->type,k->ne[0]),ggml_row_size(v->type,v->ne[0]),
+            ggml_is_quantized(k->type),ggml_is_quantized(v->type))) return false;
     const ggml_cuda_fattn_mma_resume_control control{static_cast<char *>(workspace)+plan.state_offset,int32_t(first),int32_t(end)};
     return mma_span_launch_selected(ctx,dst,spans,count,workspace,plan,control);
 }
@@ -1622,7 +1627,8 @@ bool ggml_cuda_flash_attn_ext_mma_f16_spans(
     if (active < dst->src[0]->ne[1] || active > k->ne[1] ||
             (active != k->ne[1] && (active+255)/256*256 != k->ne[1]) ||
             !ggml_cuda_kv_spans_validate(spans,count,active,k->ne[2],
-            ggml_row_size(k->type,k->ne[0]),ggml_row_size(v->type,v->ne[0]))) return false;
+            ggml_row_size(k->type,k->ne[0]),ggml_row_size(v->type,v->ne[0]),
+            ggml_is_quantized(k->type),ggml_is_quantized(v->type))) return false;
     return mma_span_launch_selected(ctx,dst,spans,count,workspace,plan);
 }
 
@@ -1659,7 +1665,7 @@ bool ggml_cuda_flash_attn_ext_mma_convert_rows(
         ggml_backend_cuda_context & ctx, ggml_type type,
         const char * source, half * destination, int rows, int64_t source_stride, int64_t destination_stride,
         bool contiguous, int width) {
-    if (!source || !destination || (width != 256 && width != 512) || rows <= 0 || source_stride <= 0 ||
+    if (!source || !destination || (width != 128 && width != 256 && width != 512) || rows <= 0 || source_stride <= 0 ||
             destination_stride < width*int64_t(sizeof(half))) return false;
     const ggml_cuda_kernel_launch_params launch({unsigned(rows),1,1},{unsigned(width/8),1,1},0,ctx.stream());
     switch (type) {

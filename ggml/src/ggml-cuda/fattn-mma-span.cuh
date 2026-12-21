@@ -157,7 +157,10 @@ static __device__ __forceinline__ void ggml_cuda_fattn_prefetch_encoded_tile(
         }
         return;
     }
-    const int bytes = ggml_cuda_fattn_encoded_traits<type>::row_bytes(full_width), chunks = bytes/16;
+    const int bytes = ggml_cuda_fattn_encoded_traits<type>::row_bytes(full_width);
+    // Encoded head-128 rows can be 8-byte aligned; cp.async needs 16-byte padded rows.
+    const int stage_pitch = (bytes + 15)&~15;
+    const int chunks = bytes/16;
     const unsigned int shared = ggml_cuda_cvta_generic_to_shared(staging);
     const int4 zero = {};
     const int first_index=flash_attn_ext_f16_span_index(spans,count,first);
@@ -170,6 +173,15 @@ static __device__ __forceinline__ void ggml_cuda_fattn_prefetch_encoded_tile(
         base=(value ? span.v : span.k)+int64_t(first-span.first)*pitch+
             int64_t(head)*(value ? span.v_head_stride : span.k_head_stride);
     }
+    const auto source_row = [&] __device__ (int row) -> const char * {
+        if (interior) return base+int64_t(row)*pitch;
+        if (row >= live) return nullptr;
+        const int index=flash_attn_ext_f16_span_index(spans,count,first+row);
+        if (index < 0) return nullptr;
+        const auto & span=spans[index];
+        return (value ? span.v : span.k)+int64_t(first+row-span.first)*(value ? span.v_token_stride : span.k_token_stride)+
+            int64_t(head)*(value ? span.v_head_stride : span.k_head_stride);
+    };
     auto load = [&] __device__ (const int n) {
         const int step = warp >> n, begin = step == warp ? 0 : chunks-chunks%(2*step), end = chunks-chunks%step;
         const int stride_i = warp/step;
@@ -178,22 +190,40 @@ static __device__ __forceinline__ void ggml_cuda_fattn_prefetch_encoded_tile(
         for (int i0 = 0; i0 < rows; i0 += warps*stride_i) {
             const int row = i0+threadIdx.y*stride_i+(step == warp ? 0 : threadIdx.x/step);
             if (i0+warps*stride_i > rows && row >= rows) break;
-            const int index = row < live && !interior ? flash_attn_ext_f16_span_index(spans,count,first+row) : -1;
-            const char * source = interior ? base+int64_t(row)*pitch : nullptr;
-            if (!interior && index >= 0) {
-                const auto & span = spans[index];
-                source = (value ? span.v : span.k)+int64_t(first+row-span.first)*(value ? span.v_token_stride : span.k_token_stride)+
-                    int64_t(head)*(value ? span.v_head_stride : span.k_head_stride);
-            }
+            const char * source = source_row(row);
 #pragma unroll
             for (int k0 = begin; k0 < end; k0 += step) {
                 const int k = k0+(step == warp ? threadIdx.x : threadIdx.x%step);
-                if (source) cp_async_cg_16<64>(shared+row*bytes+16*k,source+16*k);
-                else ggml_cuda_memcpy_1<16>(staging+row*bytes+16*k,&zero);
+                char * destination = staging+row*stage_pitch+16*k;
+                if (!source) ggml_cuda_memcpy_1<16>(destination,&zero);
+                else {
+                    const char * src = source+16*k;
+                    const unsigned int dst_shared = shared+row*stage_pitch+16*k;
+                    if ((reinterpret_cast<uintptr_t>(src)&15) == 0 && (dst_shared&15) == 0)
+                        cp_async_cg_16<64>(dst_shared,src);
+                    else ggml_cuda_memcpy_1<16,2>(destination,src);
+                }
             }
         }
     };
     ggml_cuda_unroll<6>{}(load);
+    if (const int tail = bytes-chunks*16; tail) {
+        const int thread = threadIdx.y*warp+threadIdx.x;
+        const int nthreads = warps*warp;
+        for (int row = thread; row < rows; row += nthreads) {
+            const char * source = source_row(row);
+            char * destination = staging+row*stage_pitch+chunks*16;
+            if (source && (reinterpret_cast<uintptr_t>(source+chunks*16)&1) == 0 && (tail&1) == 0) {
+                const short * src = reinterpret_cast<const short *>(source+chunks*16);
+                short * dst = reinterpret_cast<short *>(destination);
+                for (int i = 0; i < tail/2; ++i) dst[i] = src[i];
+            } else if (source) {
+                for (int i = 0; i < tail; ++i) destination[i] = source[chunks*16+i];
+            } else {
+                for (int i = 0; i < tail; ++i) destination[i] = 0;
+            }
+        }
+    }
 }
 
 // Expand completed compressed rows into the FP16 swizzle after their readers have retired.
@@ -202,6 +232,7 @@ static __device__ __forceinline__ void ggml_cuda_fattn_finish_encoded_tile(
         const char * staging, half2 * tile, int full_width, int feature, int width, bool contiguous) {
     constexpr int warp = ggml_cuda_get_physical_warp_size();
     const int bytes = ggml_cuda_fattn_encoded_traits<type>::row_bytes(full_width), chunks = width/4;
+    const int stage_pitch = (bytes + 15)&~15;
     auto load = [&] __device__ (const int n) {
         const int step = warp >> n, begin = step == warp ? 0 : chunks-chunks%(2*step), end = chunks-chunks%step;
         const int stride_i = warp/step;
@@ -215,11 +246,11 @@ static __device__ __forceinline__ void ggml_cuda_fattn_finish_encoded_tile(
                 const int k = k0+(step == warp ? threadIdx.x : threadIdx.x%step);
                 half2 decoded[4];
                 if constexpr (group_strided) {
-                    ggml_cuda_fattn_decode_strided_chunk8<type>(staging+row*bytes,2*feature+8*k,decoded);
+                    ggml_cuda_fattn_decode_strided_chunk8<type>(staging+row*stage_pitch,2*feature+8*k,decoded);
                 } else {
 #pragma unroll
                     for (int pair = 0; pair < 4; ++pair) decoded[pair] = ggml_cuda_fattn_decode_pair<type>(
-                        staging+row*bytes,2*feature+8*k+2*pair,contiguous);
+                        staging+row*stage_pitch,2*feature+8*k+2*pair,contiguous);
                 }
                 ggml_cuda_memcpy_1<16>(swizzle<stride>(tile,row*stride+k*4,row),decoded);
             }

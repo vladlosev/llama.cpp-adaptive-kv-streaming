@@ -7815,7 +7815,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     // Muse Glimmer format tests
     {
         auto tst = peg_tester("models/templates/muse-glimmer.jinja", detailed_debug);
-        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
+        tst.specials({ "<|start|>", "<|message|>", "<|eom|>", "<|eot|>" });
 
         const std::string call_markup =
             "<atem:function_calls>\n"
@@ -7908,6 +7908,24 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_reasoning("I could use " + call_markup + " here")
             .expect_content("Hello!")
+            .run();
+
+        // Commentary update before a tool call
+        tst.test(" to=commentary<|message|>Let me check.<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("Let me check.")
+            .expect_tool_calls({ { "special_function", "{\"arg1\":1}", "" } })
+            .run();
+
+        // Final answer after a commentary update
+        tst.test(" to=self<|message|>Thinking<|eom|>"
+                 "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"
+                 "<|start|>assistant to=user<|message|>Done.<|eot|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("Thinking")
+            .expect_content("Working on it.Done.")
             .run();
     }
 
@@ -9976,7 +9994,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/tencent-Hy3.jinja", { "low", "high" });
     assert_effort_levels("models/templates/muse-spark.jinja", { "minimal", "low", "medium", "high" });
     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
-    assert_effort_levels("models/templates/muse-glimmer.jinja", all_levels);
+    assert_effort_levels("models/templates/muse-glimmer.jinja", { "low", "medium", "high", "xhigh" });
     assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
     assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", all_levels);
     assert_effort_levels("models/templates/Cohere2MoE.jinja", { "none" });

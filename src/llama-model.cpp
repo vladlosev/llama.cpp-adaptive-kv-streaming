@@ -3108,7 +3108,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             ((!params.measure_only && !params.defer_full_cache) || !cparams.kv_unified ||
              (cparams.n_rs_seq && !(params.defer_full_cache && arch == LLM_ARCH_QWEN35 && cparams.n_rs_seq <= 7)) || params.mem_other ||
              (params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT && !selected_mtp) ||
-             (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_GEMMA4 && !selected_dflash) ||
+             (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_GEMMA4 && arch != LLM_ARCH_MUSE_GLIMMER && !selected_dflash) ||
              !llama_memory_selected_sequences_valid(params, cparams.n_seq_max)))
         throw std::runtime_error("selected memory factory is restricted to target measurement until group execution is bound");
 

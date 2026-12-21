@@ -82,13 +82,13 @@ static inline bool ggml_cuda_fattn_mma_resume_layout_make(
             !threads || threads%32 || threads > 1024 ||
             (columns != 1 && columns != 2 && columns != 4 && columns != 8) ||
             (groups != 2 && groups != 8) || (columns < 4 && groups != 8) ||
-            (head_width != 256 && head_width != 512) ||
+            (head_width != 128 && head_width != 256 && head_width != 512) ||
             (kv_tiles && destinations > SIZE_MAX/kv_tiles) ||
             (compact && !ggml_cuda_fattn_mma_resume_schedule_valid(destinations,blocks,kv_tiles))) return false;
     ggml_cuda_fattn_mma_resume_layout next;
     next.slots=destinations+blocks-1;
-    // Match stock's thinner half2 tiles, including head-512 at 32 columns.
-    const bool thin=columns*groups <= (head_width == 512 ? 32u : 16u);
+    // Match stock's thinner half2 tiles, including head-512 at 32 columns and head-128 only at 8.
+    const bool thin=columns*groups <= (head_width == 512 ? 32u : head_width == 128 ? 8u : 16u);
     next.thread_bytes=(thin ? head_width/2 : head_width)+4*sizeof(float);
     if (compact) {
         next.slots=ggml_cuda_fattn_mma_resume_state_slots(destinations,blocks,kv_tiles);
@@ -113,7 +113,8 @@ static inline bool ggml_cuda_fattn_mma_resume_layout_make(
 // Require complete native tiles and exact physical coverage, excluding the masked final padding.
 static inline bool ggml_cuda_fattn_mma_resume_wave_validate(
         const ggml_cuda_kv_span * spans, size_t count, size_t active, size_t capacity, size_t tile,
-        size_t first, size_t end, size_t heads, size_t key_row, size_t value_row) {
+        size_t first, size_t end, size_t heads, size_t key_row, size_t value_row,
+        bool key_quantized = false, bool value_quantized = false) {
     if (!spans || !count || count > 3 || !active || active > INT32_MAX || capacity > INT32_MAX ||
             (active+255)/256*256 != capacity || !tile || tile > 256 || (tile&(tile-1)) ||
             first >= end || end > capacity || first >= active || first%tile || end%tile ||
@@ -124,5 +125,5 @@ static inline bool ggml_cuda_fattn_mma_resume_wave_validate(
         relative[i]=spans[i]; relative[i].first-=int32_t(first);
     }
     return ggml_cuda_kv_spans_validate(relative,count,(end < active ? end : active)-first,
-        int64_t(heads),int64_t(key_row),int64_t(value_row));
+        int64_t(heads),int64_t(key_row),int64_t(value_row),key_quantized,value_quantized);
 }

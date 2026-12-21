@@ -1525,10 +1525,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
     [[maybe_unused]] char * checkpoint=nullptr;
     if constexpr (KV::resumable) {
-        static_assert((DKQ == 256 || DKQ == 512) && DKQ == DV, "unsupported resumed head geometry");
+        static_assert((DKQ == 128 || DKQ == 256 || DKQ == 512) && DKQ == DV, "unsupported resumed head geometry");
         constexpr size_t thread_bytes=sizeof(VKQ_C)+sizeof(KQ_max)+sizeof(KQ_rowsum);
 #if defined(TURING_MMA_AVAILABLE)
-        static_assert(thread_bytes == (ncols <= (DKQ == 512 ? 32 : 16) ? DV/2 : DV)+4*sizeof(float), "native checkpoint layout changed");
+        constexpr int thin_cols = DKQ == 512 ? 32 : DKQ == 128 ? 8 : 16;
+        static_assert(thread_bytes == (ncols <= thin_cols ? DV/2 : DV)+4*sizeof(float), "native checkpoint layout changed");
 #endif
         if constexpr (!feature_pipeline) {
             // Singleton slices cannot cross a wave; their map/state may be absent.

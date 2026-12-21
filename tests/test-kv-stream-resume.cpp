@@ -444,10 +444,18 @@ int main(int argc, char ** argv) {
         t.assert_equal(size_t(663552),plan.partial_offset);
         t.assert_equal(size_t(737280),plan.meta_offset);
         t.assert_equal(size_t(737856),plan.bytes);
-        for (uint32_t values : {0u,1u,4u,9u,17u,64u}) {
+        for (uint32_t values : {0u,1u,2u,3u,5u,7u,9u,17u,64u}) {
             t.assert_true(!ggml_kv_stream_resume_layout_make(24,1,3,values,plan));
             t.assert_equal(size_t(737856),plan.bytes);
         }
+    });
+    t.test("resume_layout_covers_head128_quantized_accumulators", [&](testing & t) {
+        ggml_kv_stream_resume_plan plan;
+        if (!t.assert_true(ggml_kv_stream_resume_layout_make(24,1,3,4,plan,128))) return;
+        t.assert_equal(size_t(72*128*6*sizeof(float)),plan.state_bytes);
+        t.assert_equal(size_t(72*128*4),plan.meta_offset-plan.partial_offset);
+        t.assert_equal(uint32_t(128),plan.head_dim_k);
+        t.assert_equal(uint32_t(128),plan.head_dim_v);
     });
     if (argc>1 && !std::strcmp(argv[1],"--cuda")) t.test("native_resume_contract_is_available", [&](testing & t) {
         ggml_backend_load_all(); auto * dev=ggml_backend_dev_by_name("CUDA0");
