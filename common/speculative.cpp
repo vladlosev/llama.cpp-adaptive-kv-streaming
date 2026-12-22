@@ -14,6 +14,7 @@
 #include "../src/llama-context-memory.h"
 #include "../src/llama-context.h"
 #include "../src/llama-memory-hybrid.h"
+#include "../src/llama-kv-cache-iswa.h"
 #include "../src/llama-kv-stream-model.h"
 
 #include <algorithm>
@@ -3636,8 +3637,13 @@ common_speculative_init_result::common_speculative_init_result(
     }
 
     if (streamed_block && pimpl->context) {
-        auto * hybrid = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx_tgt));
-        auto * source = hybrid ? hybrid->get_mem_attn()->get_kv_stream() : nullptr;
+        auto * memory = llama_get_memory(ctx_tgt);
+        llama_kv_stream_model * source = nullptr;
+        if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
+            source = hybrid->get_mem_attn()->get_kv_stream();
+        } else if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory)) {
+            source = iswa->get_base()->get_kv_stream();
+        }
         if (!source) throw std::runtime_error("streamed DFlash2 target has no prefetch source");
         const auto append = source->next_consumer(llama_kv_stream_access_role::append);
         const auto read = source->next_consumer(llama_kv_stream_access_role::read);

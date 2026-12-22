@@ -6784,7 +6784,7 @@ json server_context::get_vision_memory_report() const {
     const bool grouped=impl->stream_contexts!=nullptr;
     if (!impl->vision_arena || !impl->mctx || (!grouped && (!owner || !owner->valid() ||
             !owner->can_suspend_for_vision())) || !mtmd_get_vision_geometry(impl->mctx,geometry)) {
-        throw std::runtime_error("vision memory reporting requires an admitted shared-arena Qwen3-VL or Gemma4 projector");
+        throw std::runtime_error("vision memory reporting requires an admitted shared-arena Qwen3-VL, Gemma4 or Muse Glimmer projector");
     }
     auto * parent=grouped ? impl->stream_contexts->prepare_vision_parent() : owner->shared_parent();
     if (!parent) throw std::runtime_error("vision parent admission is unavailable");

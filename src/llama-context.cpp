@@ -901,7 +901,11 @@ llama_context::llama_context(
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
-    if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
+    // Muse has no recurrent state; streamed verification rolls back by truncating KV suffixes.
+    const bool streamed_attention_verify = model.arch == LLM_ARCH_MUSE_GLIMMER &&
+        (params.kv_stream_pool_bytes || params.shared_device_memory_bytes) &&
+        cparams.n_rs_seq > 0 && cparams.n_rs_seq <= 7;
+    if (cparams.n_rs_seq > 0 && ((!llm_arch_supports_rs_rollback(model.arch) && !streamed_attention_verify) || !hparams.causal_attn)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
         cparams.n_rs_seq = 0;
@@ -1202,10 +1206,13 @@ llama_context::llama_context(
         auto * target=params.ctx_other;
         const uint32_t target_rows=target->get_cparams().kv_stream_decode_rows();
         const uint32_t block_rows=serial_prediction_rows ? serial_prediction_rows : target_rows;
-        if (target->get_model().arch != LLM_ARCH_QWEN35 || target->get_cparams().kv_stream_auxiliary_layers ||
+        const auto target_arch=target->get_model().arch;
+        const bool muse_target=target_arch==LLM_ARCH_MUSE_GLIMMER;
+        if ((target_arch != LLM_ARCH_QWEN35 && !muse_target) || target->get_cparams().kv_stream_auxiliary_layers ||
+                (muse_target && (!target->get_model().hparams.n_swa || !target->kv_resources.bounded)) ||
                 !target->get_model().hparams.n_embd ||
                 !target->compute_memory || params.swa_full || !hparams.n_swa || !hparams.dflash_selector_rank ||
-                hparams.dflash_block_size < 2 || hparams.dflash_block_size > 8 ||
+                hparams.dflash_block_size < 2 ||
                 target_rows < 2 || target_rows > 8 || block_rows < 2 || block_rows > target_rows ||
                 block_rows > hparams.dflash_block_size || block_rows > cparams.n_ubatch ||
                 cparams.n_seq_max != 1 || cparams.n_rs_seq ||
@@ -1230,6 +1237,14 @@ llama_context::llama_context(
         target->serial_feature_producer=true;
         target->serial_feature_layers=model.target_layer_ids;
         for (auto id : model.target_layer_ids) target->set_embeddings_layer_inp(uint32_t(id),true);
+        // Select device feature extraction before the child captures the target workspace.
+        const char * dflash_dev = std::getenv("LLAMA_DFLASH_DEV");
+        const bool ascending = std::adjacent_find(model.target_layer_ids.begin(),model.target_layer_ids.end(),
+            [](int32_t a,int32_t b) { return a>=b; }) == model.target_layer_ids.end();
+        if (llama_model_dflash_variant(&model)!=LLAMA_DFLASH_VARIANT_LILICORR && ascending &&
+                (dflash_dev==nullptr || std::atoi(dflash_dev)!=0)) {
+            target->set_embeddings_layer_inp_dev(true);
+        }
         target->sched_reserve();
         serial_target_ctx=target;
         cparams.serial_block_rows=block_rows;
@@ -1490,8 +1505,10 @@ llama_context::llama_context(
         if (serial_target_ctx && cparams.serial_block_rows) {
             auto * parent=serial_target_ctx->compute_memory.get();
             auto * buft=ggml_backend_buffer_get_type(parent->shared_parent());
+            const uint64_t draft_cache_id=llama_kv_stream_cache_ids_reserve(1);
+            if (!draft_cache_id) throw std::runtime_error("failed to reserve bounded draft cache identity");
             llama_memory_bounded_kv_layout layout;
-            if (!llama_kv_cache_iswa::bounded_storage_requirements(hparams,params_mem,cparams,buft,{2,1},layout)) {
+            if (!llama_kv_cache_iswa::bounded_storage_requirements(hparams,params_mem,cparams,buft,{draft_cache_id,1},layout)) {
                 throw std::runtime_error("invalid bounded draft allocation quote");
             }
             if (layout.layers.size() != hparams.n_layer())
@@ -1949,7 +1966,7 @@ bool llama_context::sched_shareable() const {
     }
 
     // an arena-backed parent cannot grow a shared child compute buffer
-    if (compute_memory && !cparams.kv_streaming()) {
+    if (compute_memory) {
         return false;
     }
 
@@ -3265,12 +3282,15 @@ bool llama_context::set_embeddings_layer_inp_attn(bool value) {
 void llama_context::set_embeddings_layer_inp_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
-    if (cparams.embeddings_layer_inp_dev != value) {
-        sched_reserve_state.invalidate();
+    if (cparams.embeddings_layer_inp_dev == value) {
+        if (value && layer_inp_dev == nullptr) {
+            layer_inp_dev_alloc();
+        }
+        return;
     }
 
     cparams.embeddings_layer_inp_dev = value;
-
+    sched_reserve_state.invalidate();
     layer_inp_dev_alloc();
 }
 
@@ -6365,7 +6385,8 @@ ggml_cgraph * llama_context::graph_reserve(
         ggml_backend_sched_ptr saved;
         ~scheduler_restore() { if (saved) current=std::move(saved); }
     } measuring{sched,{}};
-    if (split_only && sizes && compute_memory) {
+    const bool temporary_measure = split_only && sizes && compute_memory;
+    if (temporary_measure) {
         ggml_backend_sched_ptr temporary(ggml_backend_sched_new(backend_ptrs.data(),backend_buft.data(),
             backend_ptrs.size(),size_t(gf_res_reserve->get_max_nodes()),cparams.pipeline_parallel,cparams.op_offload));
         if (!temporary) return nullptr;
@@ -6384,7 +6405,25 @@ ggml_cgraph * llama_context::graph_reserve(
     // initialize scheduler with the specified graph
     if (split_only) {
         if (sizes) {
+            // Split graph points node sources at copies in the temporary scheduler context.
+            std::vector<ggml_tensor *> saved_sources;
+            if (temporary_measure) {
+                const int n = ggml_graph_n_nodes(gf);
+                saved_sources.resize(size_t(n) * GGML_MAX_SRC);
+                for (int i = 0; i < n; ++i) {
+                    const auto * node = ggml_graph_node(gf, i);
+                    std::copy(node->src, node->src + GGML_MAX_SRC, saved_sources.begin() + size_t(i) * GGML_MAX_SRC);
+                }
+            }
             ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
+            if (temporary_measure) {
+                const int n = ggml_graph_n_nodes(gf);
+                for (int i = 0; i < n; ++i) {
+                    auto * node = ggml_graph_node(gf, i);
+                    std::copy(saved_sources.begin() + size_t(i) * GGML_MAX_SRC,
+                              saved_sources.begin() + size_t(i + 1) * GGML_MAX_SRC, node->src);
+                }
+            }
             for (size_t i=0;i<backend_ptrs.size();++i) if (sizes[i]==SIZE_MAX) return nullptr;
         } else {
             ggml_backend_sched_split_graph(sched.get(), gf);

@@ -363,6 +363,7 @@ struct mtmd_image_preprocessor_granite : mtmd_image_preprocessor_llava_uhd {
 // pick the patch grid closest to the input aspect ratio under the per-image token cap, stretch-resize.
 struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
     mtmd_image_preprocessor_muse_glimmer(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
+    static mtmd_image_size target_size(const mtmd_hparams & hparams, const mtmd_image_size & original_size);
     mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
     mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const override;
     int get_video_max_frames() const override;

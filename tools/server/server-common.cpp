@@ -143,11 +143,14 @@ const char * server_vision_arena_request_error(const server_task & task, bool st
                 source.hf_file!=allowed.hf_file || source.docker_repo!=allowed.docker_repo)
             return "vision arena request cannot change the configured draft model";
     } else if (requested.has_dft()) return "vision arena request cannot enable a draft model";
+    const auto is_dflash=[](auto type) {
+        return type==COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || type==COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+    };
     const bool dflash=configured && configured->has_dft() &&
         configured->draft.n_max>=1 && configured->draft.n_max<=7 &&
-        std::find(configured->types.begin(),configured->types.end(),COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)!=configured->types.end() &&
-        std::all_of(configured->types.begin(),configured->types.end(),[](auto type) {
-            return type==COMMON_SPECULATIVE_TYPE_NONE || type==COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+        std::any_of(configured->types.begin(),configured->types.end(),is_dflash) &&
+        std::all_of(configured->types.begin(),configured->types.end(),[&](auto type) {
+            return type==COMMON_SPECULATIVE_TYPE_NONE || is_dflash(type) ||
                 type==COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V;
         });
     const bool ngram=dflash && std::find(configured->types.begin(),configured->types.end(),
@@ -163,15 +166,16 @@ const char * server_vision_arena_request_error(const server_task & task, bool st
         const bool active=std::any_of(requested.types.begin(),requested.types.end(),[](auto type) {
             return type!=COMMON_SPECULATIVE_TYPE_NONE;
         });
-        if (active && (std::find(requested.types.begin(),requested.types.end(),COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)==requested.types.end() ||
+        if (active && (!std::any_of(requested.types.begin(),requested.types.end(),is_dflash) ||
                 std::find(requested.types.begin(),requested.types.end(),COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V)==requested.types.end()))
             return "vision arena request cannot change the configured mixed proposal sources";
     }
     for (auto type : task.params.speculative.types) if (type != COMMON_SPECULATIVE_TYPE_NONE &&
             !(streamed_mtp && type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP && requested.draft.n_max >= 1 && requested.draft.n_max <= 3 &&
                 (!configured || requested.draft.n_max <= configured->draft.n_max)) &&
-            !(dflash && type==COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH && requested.draft.n_max>=1 &&
-                requested.draft.n_max<=configured->draft.n_max) &&
+            !(dflash && is_dflash(type) &&
+                std::find(configured->types.begin(),configured->types.end(),type)!=configured->types.end() &&
+                requested.draft.n_max>=1 && requested.draft.n_max<=configured->draft.n_max) &&
             !(ngram && type==COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V))
         return "vision arena request cannot change the qualified speculation mode";
     try {

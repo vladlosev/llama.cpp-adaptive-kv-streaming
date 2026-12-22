@@ -1002,6 +1002,7 @@ struct mtmd_context {
         model_params.image_min_tokens            = ctx_params.image_min_tokens;
         model_params.image_max_tokens            = ctx_params.image_max_tokens;
         model_params.no_alloc                    = no_alloc;
+        model_params.defer_weights               = defer_weights;
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
 
@@ -1013,6 +1014,10 @@ struct mtmd_context {
         // soprano and pocket-tts without voice cloning have no encoder
         if (!models.v && !models.a && !models.gen_a) {
             throw std::runtime_error(mtmd_format("Failed to load mmproj model from %s\n", mmproj_fname));
+        }
+        if (models.v) {
+            weight_metadata = std::move(models.v->weight_metadata);
+            weights = std::move(models.v->weights);
         }
 
         int max_nodes = 0;
@@ -1029,7 +1034,7 @@ struct mtmd_context {
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
-            /* warmup            */ ctx_params.warmup,
+            /* warmup            */ ctx_params.warmup && !defer_weights,
         };
         if (models.v) {
             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
@@ -1054,6 +1059,20 @@ struct mtmd_context {
             tiny_voca_prosody .reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.prosody.",  g::n_prosody_layer));
             tiny_voca_acoustic.reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.acoustic.", g::n_acoustic_layer));
             tiny_voca_flash_attn = ctx_params.flash_attn_type;
+        }
+        if (defer_weights) {
+            if (!models.v || !weight_metadata) {
+                throw std::runtime_error("deferred projector storage requires a vision projector");
+            }
+            auto verified = std::make_unique<mtmd_compute_workspace>(backends->sched.get(), backends->ptrs, size_t(max_nodes));
+            if (!verified->supported()) {
+                throw std::runtime_error("deferred projector storage needs verified native retirement");
+            }
+            weight_residency = mtmd_projector_residency::create_unloaded(weight_metadata,
+                ggml_backend_get_default_buffer_type(backends->backend), weight_hooks());
+            if (!weight_residency) {
+                throw std::runtime_error("failed to create deferred projector storage");
+            }
         }
         for (size_t i = 0; i < backends->ptrs.size(); ++i) {
             const size_t size = ggml_backend_sched_get_buffer_size(backends->sched.get(), backends->ptrs[i]);
@@ -1760,8 +1779,8 @@ struct mtmd_weight_operation {
         if (!ctx || ctx->weight_busy) return;
         if (ctx->weight_residency) {
             if (!ctx->weight_residency->begin(ctx->weight_residency->generation())) return;
-        } else if (ctx->weights) {
-            // eager binding tracked by shared ownership
+        } else if (!ctx->weights) {
+            return;
         }
         ctx->weight_busy = entered = true;
     }
@@ -5241,6 +5260,7 @@ bool mtmd_get_vision_geometry(mtmd_context * ctx, mtmd_vision_geometry & output)
     mtmd_vision_geometry next;
     if (type==PROJECTOR_TYPE_QWEN3VL) next.family="qwen3vl";
     else if (type==PROJECTOR_TYPE_GEMMA4V || type==PROJECTOR_TYPE_GEMMA4UV) next.family="gemma4";
+    else if (type==PROJECTOR_TYPE_MUSE_GLIMMER || type==PROJECTOR_TYPE_MUSE_GLIMMER_1_5) next.family="muse-glimmer";
     else return false;
     const auto & h=ctx->ctx_v->model.hparams;
     if (h.patch_size<=0 || h.n_merge<=0 || h.patch_size>1024/h.n_merge) return false;
@@ -5257,7 +5277,7 @@ bool mtmd_get_vision_geometry(mtmd_context * ctx, mtmd_vision_geometry & output)
 
 bool mtmd_vision_shape_for_budget(const mtmd_vision_geometry & g, int budget,
         int ratio_width, int ratio_height, mtmd_vision_shape & output) {
-    if ((g.family!="qwen3vl" && g.family!="gemma4") || g.patch_size<=0 || g.merge<=0 ||
+    if ((g.family!="qwen3vl" && g.family!="gemma4" && g.family!="muse-glimmer") || g.patch_size<=0 || g.merge<=0 ||
             g.patch_size>1024/g.merge || g.min_tokens<=0 || g.max_tokens<g.min_tokens ||
             g.max_tokens>65536 || budget<g.min_tokens || budget>g.max_tokens ||
             ratio_width<=0 || ratio_height<=0 || ratio_width>16 || ratio_height>16 ||
@@ -5274,6 +5294,7 @@ bool mtmd_vision_shape_for_budget(const mtmd_vision_geometry & g, int budget,
     h.image_max_pixels=budget*alignment*alignment;
     const mtmd_image_size original{int(width),int(height)};
     const auto size=g.family=="gemma4" ? mtmd_image_preprocessor_gemma4::target_size(h,original) :
+        g.family=="muse-glimmer" ? mtmd_image_preprocessor_muse_glimmer::target_size(h,original) :
         mtmd_image_preprocessor_dyn_size::get_target_size(h,original);
     if (size.width<=0 || size.height<=0 || size.width%alignment || size.height%alignment) return false;
     mtmd_vision_shape next;
@@ -5484,12 +5505,17 @@ bool mtmd_decode_use_mrope(const mtmd_context * ctx) {
 bool mtmd_vision_phase_compatible(const mtmd_context * ctx,const llama_model * model) noexcept {
     if (!ctx || !model || !ctx->ctx_v || ctx->ctx_a) return false;
     const auto rope=llama_model_rope_type(model);
-    if (mtmd_decode_use_mrope(ctx)) return rope==LLAMA_ROPE_TYPE_MROPE || rope==LLAMA_ROPE_TYPE_IMROPE;
-    if (ctx->proj_type_v()!=PROJECTOR_TYPE_GEMMA4V || rope!=LLAMA_ROPE_TYPE_NEOX ||
-            !mtmd_decode_use_non_causal(ctx,nullptr)) return false;
     char architecture[32];
     const auto length=llama_model_meta_val_str(model,"general.architecture",architecture,sizeof(architecture));
-    return length>0 && size_t(length)<sizeof(architecture) && !std::strcmp(architecture,"gemma4");
+    const bool arch_known=length>0 && size_t(length)<sizeof(architecture);
+    const auto proj=ctx->proj_type_v();
+    if (proj==PROJECTOR_TYPE_MUSE_GLIMMER || proj==PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
+        return rope==LLAMA_ROPE_TYPE_NORM && !mtmd_decode_use_mrope(ctx) && arch_known && !std::strcmp(architecture,"muse-glimmer");
+    }
+    if (mtmd_decode_use_mrope(ctx)) return rope==LLAMA_ROPE_TYPE_MROPE || rope==LLAMA_ROPE_TYPE_IMROPE;
+    if (proj!=PROJECTOR_TYPE_GEMMA4V || rope!=LLAMA_ROPE_TYPE_NEOX ||
+            !mtmd_decode_use_non_causal(ctx,nullptr)) return false;
+    return arch_known && !std::strcmp(architecture,"gemma4");
 }
 
 bool mtmd_support_vision(const mtmd_context * ctx) {

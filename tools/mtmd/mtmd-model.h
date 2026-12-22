@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "mtmd-impl.h"
+#include "mtmd-projector-storage.h"
 
 #include <algorithm>
 #include <array>
@@ -1285,6 +1286,8 @@ struct mtmd_model {
     // weights
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
+    std::shared_ptr<mtmd_projector_metadata> weight_metadata;
+    std::shared_ptr<mtmd_projector_weights>  weights;
     std::map<ggml_backend_dev_t, size_t> mem_weights;
 
     // embeddings
@@ -1727,6 +1730,7 @@ struct mtmd_model_params {
     int32_t image_min_tokens = -1;
     int32_t image_max_tokens = -1;
     bool no_alloc = false; // only create the tensors, do not read their data
+    bool defer_weights = false; // keep vision tensors unbound until a caller loads them
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
 };

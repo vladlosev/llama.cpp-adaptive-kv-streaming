@@ -2261,19 +2261,26 @@ static mtmd_image_size muse_glimmer_grid_size(int img_w, int img_h, int patch_hw
     return mtmd_image_size{ best_npw * patch_hw, best_nph * patch_hw };
 }
 
+mtmd_image_size mtmd_image_preprocessor_muse_glimmer::target_size(const mtmd_hparams & hparams,
+        const mtmd_image_size & original_size) {
+    const int patch_hw   = hparams.patch_size * hparams.n_merge;
+    const int patch_area = patch_hw * patch_hw;
+    if (patch_hw <= 0 || patch_area <= 0 || hparams.image_max_pixels <= 0 ||
+            original_size.width <= 0 || original_size.height <= 0) return {};
+    const int max_tokens = hparams.image_max_pixels / patch_area;
+    return muse_glimmer_grid_size(original_size.width, original_size.height, patch_hw, max_tokens);
+}
+
 mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const mtmd_image_u8 & img) const {
     const int patch_hw   = hparams.patch_size * hparams.n_merge;
-    const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
-    GGML_ASSERT(patch_area > 0 && hparams.image_max_pixels > 0);
-    const int max_tokens = hparams.image_max_pixels / patch_area;
+    GGML_ASSERT(patch_hw > 0 && hparams.image_max_pixels > 0);
 
     const mtmd_image_size original_size = img.get_size();
-    const mtmd_image_size target_size   = muse_glimmer_grid_size(
-        original_size.width, original_size.height, patch_hw, max_tokens);
+    const mtmd_image_size resized_size  = target_size(hparams, original_size);
 
     // PIL resizes directly to (target_w, target_h) -- a stretch, no padding.
     mtmd_image_u8 resized_image;
-    img_tool::resize(img, resized_image, target_size, hparams.image_resize_algo, PAD_NONE);
+    img_tool::resize(img, resized_image, resized_size, hparams.image_resize_algo, PAD_NONE);
 
     mtmd_image_preproc_out output;
     output.append(hparams, resized_image, true);

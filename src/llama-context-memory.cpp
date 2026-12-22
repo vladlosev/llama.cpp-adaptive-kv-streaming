@@ -100,8 +100,11 @@ struct llama_context_memory::implementation : llama_memory_executor_backend {
     uint64_t last_transition_us = 0;
     std::function<bool()> before_capture;
     std::function<bool()> external_submission_allowed;
-    std::unique_ptr<llama_memory_bounded_kv> bounded_cache;
-    llama_memory_resource bounded_resource;
+    struct bounded_cache_entry {
+        std::unique_ptr<llama_memory_bounded_kv> cache;
+        llama_memory_resource resource;
+    };
+    std::vector<bounded_cache_entry> bounded_caches;
     std::unique_ptr<ggml_backend_memory_lease,decltype(&ggml_backend_memory_lease_free)> staging_lease{nullptr,ggml_backend_memory_lease_free};
     llama_memory_resource staging_resource;
     size_t staging_bytes=0;
@@ -847,7 +850,7 @@ std::unique_ptr<llama_context_memory> llama_context_memory::create(ggml_backend_
 llama_context_memory::llama_context_memory(std::unique_ptr<implementation> impl) : impl(std::move(impl)) {}
 
 ggml_backend_memory_lease_t llama_context_memory_loan::lease() const noexcept { return storage; }
-bool llama_context_memory::has_bounded_cache() const noexcept { return bool(impl->bounded_cache); }
+bool llama_context_memory::has_bounded_cache() const noexcept { return !impl->bounded_caches.empty(); }
 
 bool llama_context_memory::covers_workspace(const llama_compute_workspace_plan & plan) const noexcept {
     if (!valid() || plan.phase_sizes.size() != 2 || plan.groups.size() != impl->arenas.size()) return false;
@@ -880,7 +883,7 @@ bool llama_context_memory::grow_workspace(const llama_compute_workspace_plan & p
             !impl->serial_children.empty() || kv_device_suspended() ||
             plan.phase_sizes.size() != 2 || plan.groups.size() != impl->arenas.size() ||
             impl->kv_arena >= plan.groups.size()) return false;
-    bool growing=false;
+    bool growing=false, host_growth=false;
     for (size_t g=0;g<plan.groups.size();++g) {
         const auto & group=plan.groups[g];
         const auto & arena=impl->arenas[g];
@@ -895,34 +898,109 @@ bool llama_context_memory::grow_workspace(const llama_compute_workspace_plan & p
             bool found=false;
             for (const auto & stage : impl->phase_target.plan.stages) if (stage.id == id)
                 for (const auto & requirement : stage.requirements) if (requirement.resource == g+1) {
-                    if (requirement.alignment != group.alignment || (g != impl->kv_arena && bytes > requirement.size_min)) return false;
-                    growing=growing || bytes > requirement.size_min;
+                    if (requirement.alignment != group.alignment) return false;
+                    if (bytes > requirement.size_min) {
+                        if (g == impl->kv_arena) growing = true;
+                        else if (ggml_backend_buft_is_host(group.buft)) host_growth = true;
+                        else return false;
+                    }
                     found=true;
                 }
             if (!found) return false;
         }
         if (group.size != maximum) return false;
     }
-    if (!growing) {
+    if (!growing && !host_growth) {
         if (result) *result={llama_context_memory_create_status::success};
         return true;
     }
     serial_gate gate(impl->serial_busy);
+    bool changed=false;
     try {
-        llama_memory_transition_target candidate;
-        if (!impl->serial_workspace_target(plan.phase_sizes[0][impl->kv_arena],
-                plan.phase_sizes[1][impl->kv_arena],candidate,result)) return false;
-        if (!impl->apply_target(candidate)) {
+        if (!host_growth) {
+            llama_memory_transition_target candidate;
+            if (!impl->serial_workspace_target(plan.phase_sizes[0][impl->kv_arena],
+                    plan.phase_sizes[1][impl->kv_arena],candidate,result)) return false;
+            if (!impl->apply_target(candidate)) {
+                if (result) result->status=llama_context_memory_create_status::transition_failed;
+                return false;
+            }
+            impl->phase_target=std::move(candidate);
+            for (const auto & stage : impl->phase_target.plan.stages)
+                for (const auto & requirement : stage.requirements) if (requirement.resource == impl->kv_workspace_resource)
+                    impl->kv_workspace_max=std::max(impl->kv_workspace_max,requirement.size_min);
+            if (result) *result={llama_context_memory_create_status::success};
+            return true;
+        }
+        auto target=impl->phase_target;
+        target.stage = impl->active_stage == impl->decode_stage ? impl->decode_stage : impl->prefill_stage;
+        std::vector<llama_memory_workspace_group> configured;
+        std::vector<llama_compute_arena_ptr> host_replacements(plan.groups.size());
+        for (size_t g=0;g<plan.groups.size();++g) {
+            const auto & group=plan.groups[g];
+            const uint64_t id=g+1;
+            const auto resource=std::find_if(target.plan.resources.begin(),target.plan.resources.end(),
+                [&](const auto & value){return value.id==id;});
+            if (resource==target.plan.resources.end()) return false;
+            llama_memory_workspace_group next{group,*resource,{}};
+            next.allow_larger_grants = g == impl->kv_arena;
+            size_t workspace_size=0;
+            for (auto & stage : target.plan.stages) {
+                size_t bytes=stage.id==impl->suspend_stage ? 0 : stage.id==impl->prefill_stage ? plan.phase_sizes[0][g] :
+                    stage.id==impl->decode_stage ? plan.phase_sizes[1][g] : group.size;
+                if (g == impl->kv_arena) bytes=std::max(bytes,impl->child_workspace_minimum(group.buft,stage.id));
+                for (auto & requirement : stage.requirements) if (requirement.resource == id)
+                    requirement.size_min=requirement.size_preferred=bytes;
+                next.stages.push_back({stage.id,bytes});
+                workspace_size=std::max(workspace_size,bytes);
+            }
+            next.workspace.size=workspace_size;
+            if (g != impl->kv_arena && workspace_size > target.budgets[g].capacity) {
+                if (!ggml_backend_buft_is_host(group.buft)) return false;
+                host_replacements[g].reset(ggml_backend_memory_arena_new(group.buft,workspace_size));
+                if (!host_replacements[g]) return false;
+                target.budgets[g].capacity=workspace_size;
+            }
+            configured.push_back(std::move(next));
+        }
+        for (const auto & stage : target.plan.stages) {
+            llama_memory_layout layout;
+            if (llama_memory_layout_elastic(target.plan,stage.id,target.budgets,target.fixed,layout).status !=
+                    llama_memory_layout_status::success) {
+                if (result) result->status=llama_context_memory_create_status::insufficient_budget;
+                return false;
+            }
+        }
+        auto * state=impl.get();
+        auto workspace=std::make_unique<llama_memory_workspace>(impl->sched,std::move(configured),llama_memory_workspace_hooks{
+            [state]{state->executor.quiesce();return true;},[state]{return state->invalidate();}});
+        std::vector<llama_memory_consumer *> consumers{workspace.get()};
+        if (impl->shared_stream) consumers.push_back(impl->shared_stream->memory_consumer());
+        for (auto & entry : impl->bounded_caches) consumers.push_back(entry.cache.get());
+        auto transition=std::make_unique<llama_memory_transition>(std::move(consumers));
+        if (!impl->workspace->close()) return false;
+        changed=true;
+        impl->transition=std::move(transition);
+        impl->workspace=std::move(workspace);
+        for (size_t g=0;g<host_replacements.size();++g) if (host_replacements[g]) {
+            impl->arenas[g].arena=std::move(host_replacements[g]);
+            impl->arenas[g].capacity=target.budgets[g].capacity;
+            impl->supplied[g].arena=impl->arenas[g].arena.get();
+        }
+        if (!impl->apply_target(target)) {
             if (result) result->status=llama_context_memory_create_status::transition_failed;
+            impl->invalid=true;
             return false;
         }
-        impl->phase_target=std::move(candidate);
+        impl->phase_target=std::move(target);
+        impl->kv_workspace_max=0;
         for (const auto & stage : impl->phase_target.plan.stages)
             for (const auto & requirement : stage.requirements) if (requirement.resource == impl->kv_workspace_resource)
                 impl->kv_workspace_max=std::max(impl->kv_workspace_max,requirement.size_min);
         if (result) *result={llama_context_memory_create_status::success};
         return true;
     } catch (...) {
+        if (changed) impl->invalid=true;
         if (result) result->status=llama_context_memory_create_status::allocation_failed;
         return false;
     }
@@ -932,7 +1010,10 @@ llama_context_memory_loan::~llama_context_memory_loan() {
     if (!storage) return;
     ggml_backend_memory_lease_free(storage);
     if (auto token=owner.lock()) if (*token) {
-        if ((*token)->impl->bounded_resource.id == resource) (*token)->release_bounded_cache();
+        bool bounded=false;
+        for (const auto & entry : (*token)->impl->bounded_caches)
+            if (entry.resource.id == resource) { bounded=true; break; }
+        if (bounded) (*token)->release_bounded_cache(resource);
         else if ((*token)->impl->staging_resource.id == resource) (*token)->release_staging();
         else if ((*token)->impl->recurrent_resource.id == resource) (*token)->release_recurrent_state();
     }
@@ -964,11 +1045,13 @@ std::unique_ptr<llama_context_memory_loan> llama_context_memory::reserve_region(
         *admission={};
         admission->available_bytes=impl->kv_parent_capacity;
     }
-    if (!valid() || impl->serial_borrowed || impl->serial_busy || (layout && impl->bounded_cache) ||
+    if (!valid() || impl->serial_borrowed || impl->serial_busy ||
             (recurrent ? bool(impl->recurrent_lease) : !layout && bool(impl->staging_lease)) ||
             (!impl->serial_children.empty() && !((recurrent || !layout) && impl->recurrent_replanning)) || !impl->kv_parent || impl->kv_arena >= impl->arenas.size() ||
             (layout && layout->buft != ggml_backend_buffer_get_type(impl->kv_parent)) ||
             !bytes || (!admission && bytes > impl->kv_parent_capacity)) return {};
+    if (layout) for (const auto & entry : impl->bounded_caches)
+        if (entry.cache->identity().id == layout->cache.identity.id) return {};
     serial_gate gate(impl->serial_busy);
     bool changed=false;
     try {
@@ -1033,7 +1116,7 @@ std::unique_ptr<llama_context_memory_loan> llama_context_memory::reserve_region(
         auto cache=layout ? std::make_unique<llama_memory_bounded_kv>(*layout,resource) : nullptr;
         std::vector<llama_memory_consumer *> consumers{impl->workspace.get()};
         if (impl->shared_stream) consumers.push_back(impl->shared_stream->memory_consumer());
-        if (impl->bounded_cache) consumers.push_back(impl->bounded_cache.get());
+        for (auto & entry : impl->bounded_caches) consumers.push_back(entry.cache.get());
         if (cache) consumers.push_back(cache.get());
         auto next=std::make_unique<llama_memory_transition>(std::move(consumers));
         auto result=std::unique_ptr<llama_context_memory_loan>(new llama_context_memory_loan(impl->lifetime));
@@ -1062,8 +1145,7 @@ std::unique_ptr<llama_context_memory_loan> llama_context_memory::reserve_region(
         }
         auto previous=std::move(impl->transition);
         if (cache) {
-            impl->bounded_resource=resource;
-            impl->bounded_cache=std::move(cache);
+            impl->bounded_caches.push_back({std::move(cache),resource});
         } else if (recurrent) {
             impl->recurrent_resource=resource;impl->recurrent_bytes=bytes;
             impl->recurrent_lease.reset(ggml_backend_memory_lease_retain(initial.get()));
@@ -1074,8 +1156,11 @@ std::unique_ptr<llama_context_memory_loan> llama_context_memory::reserve_region(
         impl->transition=std::move(next);
         if (!impl->apply_target(target)) {
             impl->transition.reset();
-            if (layout) { impl->bounded_cache.reset(); impl->bounded_resource={}; }
-            else if (recurrent) {impl->recurrent_lease.reset();impl->recurrent_bytes=0;impl->recurrent_resource={};}
+            if (layout) {
+                auto found=std::find_if(impl->bounded_caches.begin(),impl->bounded_caches.end(),
+                    [&](const auto & entry) { return entry.resource.id == resource.id; });
+                if (found != impl->bounded_caches.end()) impl->bounded_caches.erase(found);
+            } else if (recurrent) {impl->recurrent_lease.reset();impl->recurrent_bytes=0;impl->recurrent_resource={};}
             else { impl->staging_lease.reset(); impl->staging_bytes=0; impl->staging_resource={}; }
             initial.reset();
             impl->transition=std::move(previous); restore(); return {};
@@ -1084,7 +1169,7 @@ std::unique_ptr<llama_context_memory_loan> llama_context_memory::reserve_region(
         impl->phase_target=std::move(target);
         if (!result->storage) {
             if (admission) admission->status=llama_context_memory_create_status::allocation_failed;
-            gate.busy=false; if (layout) release_bounded_cache(); else if (recurrent) release_recurrent_state(); else release_staging(); return {};
+            gate.busy=false; if (layout) release_bounded_cache(id); else if (recurrent) release_recurrent_state(); else release_staging(); return {};
         }
         if (admission) admission->status=llama_context_memory_create_status::success;
         return result;
@@ -1100,18 +1185,30 @@ std::unique_ptr<llama_context_memory_loan> llama_context_memory::reserve_region(
 
 // Removing the last loan is transactional; retained external readers keep the old fixed region intact.
 bool llama_context_memory::release_bounded_cache() noexcept {
-    return release_region(true);
+    while (!impl->bounded_caches.empty()) {
+        const auto resource=impl->bounded_caches.front().resource.id;
+        if (!release_bounded_cache(resource)) return false;
+    }
+    return true;
+}
+bool llama_context_memory::release_bounded_cache(uint64_t resource) noexcept {
+    return release_region(true,false,resource);
 }
 bool llama_context_memory::release_staging() noexcept { return release_region(false); }
 bool llama_context_memory::release_recurrent_state() noexcept { return release_region(false,true); }
 
-bool llama_context_memory::release_region(bool cache,bool recurrent) noexcept {
-    if (cache ? !impl->bounded_cache : recurrent ? !impl->recurrent_lease : !impl->staging_lease) return true;
+bool llama_context_memory::release_region(bool cache,bool recurrent,uint64_t resource_id) noexcept {
+    size_t bounded_index = SIZE_MAX;
+    if (cache) {
+        for (size_t i=0;i<impl->bounded_caches.size();++i)
+            if (impl->bounded_caches[i].resource.id == resource_id) { bounded_index=i; break; }
+        if (bounded_index == SIZE_MAX) return true;
+    } else if (recurrent ? !impl->recurrent_lease : !impl->staging_lease) return true;
     if (!valid() || impl->serial_busy || (!impl->serial_children.empty() && !(recurrent && impl->recurrent_replanning))) return false;
     serial_gate gate(impl->serial_busy);
     try {
-        const auto layout=cache ? impl->bounded_cache->layout() : llama_memory_bounded_kv_layout{};
-        const auto resource=cache ? impl->bounded_resource : recurrent ? impl->recurrent_resource : impl->staging_resource;
+        const auto layout=cache ? impl->bounded_caches[bounded_index].cache->layout() : llama_memory_bounded_kv_layout{};
+        const auto resource=cache ? impl->bounded_caches[bounded_index].resource : recurrent ? impl->recurrent_resource : impl->staging_resource;
         auto before=impl->phase_target;
         if (impl->shared_stream && !impl->recurrent_replanning) before.stage=impl->active_stage == impl->decode_stage ? impl->decode_stage : impl->prefill_stage;
         auto target=before;
@@ -1124,20 +1221,32 @@ bool llama_context_memory::release_region(bool cache,bool recurrent) noexcept {
         erase_id(target.fixed,[&](const auto & value) { return value.region.id == resource.id; });
         for (auto & stage : target.plan.stages)
             erase_id(stage.requirements,[&](const auto & value) { return value.resource == resource.id; });
-        std::vector<llama_memory_consumer *> consumers{impl->workspace.get()};
-        if (impl->shared_stream) consumers.push_back(impl->shared_stream->memory_consumer());
-        if (!cache && impl->bounded_cache) consumers.push_back(impl->bounded_cache.get());
-        auto next=std::make_unique<llama_memory_transition>(consumers);
         auto restored=cache ? std::make_unique<llama_memory_bounded_kv>(layout,resource) : nullptr;
-        if (restored) consumers.push_back(restored.get());
-        auto recovery=std::make_unique<llama_memory_transition>(std::move(consumers));
+        const auto consumers=[&](bool include_restored) {
+            std::vector<llama_memory_consumer *> values{impl->workspace.get()};
+            if (impl->shared_stream) values.push_back(impl->shared_stream->memory_consumer());
+            for (size_t i=0;i<impl->bounded_caches.size();++i) {
+                if (cache && i == bounded_index) continue;
+                values.push_back(impl->bounded_caches[i].cache.get());
+            }
+            if (include_restored && restored) values.push_back(restored.get());
+            return values;
+        };
+        auto next=std::make_unique<llama_memory_transition>(consumers(false));
+        auto recovery=std::make_unique<llama_memory_transition>(consumers(true));
         impl->transition=std::move(next);
-        if (cache) impl->bounded_cache.reset(); else if (recurrent) impl->recurrent_lease.reset(); else impl->staging_lease.reset();
+        std::unique_ptr<llama_memory_bounded_kv> removed;
+        if (cache) {
+            removed=std::move(impl->bounded_caches[bounded_index].cache);
+            impl->bounded_caches.erase(impl->bounded_caches.begin()+bounded_index);
+        } else if (recurrent) impl->recurrent_lease.reset(); else impl->staging_lease.reset();
+        removed.reset();
         if (impl->apply_target(target)) {
             impl->phase_target=std::move(target);
-            if (cache) impl->bounded_resource={};
-            else if (recurrent) {impl->recurrent_resource={};impl->recurrent_bytes=0;}
-            else { impl->staging_resource={}; impl->staging_bytes=0; }
+            if (!cache) {
+                if (recurrent) {impl->recurrent_resource={};impl->recurrent_bytes=0;}
+                else { impl->staging_resource={}; impl->staging_bytes=0; }
+            }
             return true;
         }
         auto * lease=ggml_backend_memory_arena_acquire(impl->arenas[impl->kv_arena].arena.get(),resource.id);
@@ -1145,7 +1254,7 @@ bool llama_context_memory::release_region(bool cache,bool recurrent) noexcept {
         if (!cache && lease) (recurrent ? impl->recurrent_lease : impl->staging_lease).reset(ggml_backend_memory_lease_retain(lease));
         ggml_backend_memory_lease_free(lease);
         if (!rebound) { impl->invalid=true; return false; }
-        if (cache) impl->bounded_cache=std::move(restored);
+        if (cache) impl->bounded_caches.insert(impl->bounded_caches.begin()+bounded_index,{std::move(restored),resource});
         impl->transition=std::move(recovery);
         return false;
     } catch (...) { impl->invalid=true; return false; }
@@ -1292,7 +1401,7 @@ bool llama_context_memory::reconfigure_recurrent_workspace(const llama_compute_w
             [state]{state->executor.quiesce();return true;},[state]{return state->invalidate();}});
         std::vector<llama_memory_consumer *> consumers{workspace.get()};
         if (impl->shared_stream) consumers.push_back(impl->shared_stream->memory_consumer());
-        if (impl->bounded_cache) consumers.push_back(impl->bounded_cache.get());
+        for (auto & entry : impl->bounded_caches) consumers.push_back(entry.cache.get());
         auto transition=std::make_unique<llama_memory_transition>(std::move(consumers));
         if (!impl->workspace->close()) return false;
         changed=true;impl->transition=std::move(transition);impl->workspace=std::move(workspace);
@@ -1651,7 +1760,7 @@ bool llama_context_memory::register_shared_read_consumer() noexcept {
     if (!valid() || !impl->serial_borrowed || !impl->serial_parent || impl->serial_suspended_borrow ||
             impl->serial_prefill_only || impl->serial_busy || impl->serial_bounded_resource) return false;
     auto & parent=*impl->serial_parent->impl;
-    if (!impl->serial_parent->valid() || parent.serial_busy || !parent.shared_stream || !parent.bounded_cache ||
+    if (!impl->serial_parent->valid() || parent.serial_busy || !parent.shared_stream || parent.bounded_caches.empty() ||
             parent.shared_stream->auxiliary_cache() ||
             std::find(parent.serial_children.begin(),parent.serial_children.end(),this)==parent.serial_children.end()) return false;
     impl->serial_shared_read=true;
@@ -1661,11 +1770,13 @@ bool llama_context_memory::register_bounded_write_consumer(ggml_backend_memory_l
     if (!storage || !valid() || !impl->serial_borrowed || !impl->serial_parent ||
             impl->serial_suspended_borrow || impl->serial_prefill_only || impl->serial_busy || impl->serial_shared_read) return false;
     auto & parent=*impl->serial_parent->impl;
-    if (!impl->serial_parent->valid() || parent.serial_busy || !parent.shared_stream || !parent.bounded_cache ||
+    if (!impl->serial_parent->valid() || parent.serial_busy || !parent.shared_stream || parent.bounded_caches.empty() ||
             parent.shared_stream->auxiliary_cache() || !parent.fixed_regions_match() ||
             std::find(parent.serial_children.begin(),parent.serial_children.end(),this)==parent.serial_children.end()) return false;
     ggml_backend_memory_region region{};
-    if (!ggml_backend_memory_lease_get_region(storage,&region) || region.id!=parent.bounded_resource.id ||
+    if (!ggml_backend_memory_lease_get_region(storage,&region) ||
+            std::none_of(parent.bounded_caches.begin(),parent.bounded_caches.end(),
+                [&](const auto & entry) { return entry.resource.id == region.id; }) ||
             region.offset>parent.kv_parent_capacity || region.size>parent.kv_parent_capacity-region.offset) return false;
     const auto fixed=std::find_if(parent.phase_target.fixed.begin(),parent.phase_target.fixed.end(),[&](const auto & value) {
         const auto & expected=value.region;
@@ -1693,13 +1804,15 @@ bool llama_context_memory::can_suspend_for_vision() const noexcept {
         ++drafts;
         shared_reads+=child->impl->serial_shared_read ? 1 : 0;
         if (child->impl->serial_bounded_resource) {
-            if (child->impl->serial_shared_read || !impl->bounded_cache ||
-                    child->impl->serial_bounded_resource!=impl->bounded_resource.id || !impl->fixed_regions_match()) return false;
+            const auto found=std::find_if(impl->bounded_caches.begin(),impl->bounded_caches.end(),
+                [&](const auto & entry) { return entry.resource.id==child->impl->serial_bounded_resource; });
+            if (child->impl->serial_shared_read || found==impl->bounded_caches.end() ||
+                    child->impl->serial_bounded_resource!=found->resource.id || !impl->fixed_regions_match()) return false;
             ++bounded_writers;
         }
     }
     if (impl->shared_stream->auxiliary_cache()) return drafts==1 && shared_reads==0 && bounded_writers==0;
-    return drafts==0 || (drafts==1 && impl->bounded_cache && shared_reads+bounded_writers==1);
+    return drafts==0 || (drafts==1 && !impl->bounded_caches.empty() && shared_reads+bounded_writers==1);
 }
 ggml_backend_buffer_t llama_context_memory::shared_parent() const noexcept { return impl->kv_parent; }
 size_t llama_context_memory::shared_parent_capacity() const noexcept { return impl->kv_parent_capacity; }
@@ -1733,7 +1846,13 @@ bool llama_context_memory::diagnostics(
     if (kv_device_suspended()) {
         if (impl->kv_arena < impl->arenas.size() && ggml_backend_memory_arena_lease_count(impl->arenas[impl->kv_arena].arena.get()))
             borrowed = ggml_backend_memory_arena_used(impl->arenas[impl->kv_arena].arena.get());
-        for (size_t retained : {impl->bounded_cache ? impl->bounded_cache->layout().allocation.bytes : 0,impl->staging_bytes,impl->recurrent_bytes}) {
+        size_t retained_cache=0;
+        for (const auto & entry : impl->bounded_caches) {
+            const size_t bytes=entry.cache->layout().allocation.bytes;
+            if (bytes>SIZE_MAX-retained_cache) return false;
+            retained_cache+=bytes;
+        }
+        for (size_t retained : {retained_cache,impl->staging_bytes,impl->recurrent_bytes}) {
             if (retained > borrowed) return false;
             borrowed -= retained;
         }
@@ -1765,7 +1884,13 @@ bool llama_context_memory::diagnostics(
     };
     output.kv_device_suspended = kv_device_suspended();
     output.borrowed_phase_bytes = borrowed;
-    output.persistent_cache_bytes=impl->bounded_cache ? impl->bounded_cache->layout().allocation.bytes : 0;
+    size_t persistent_cache_bytes=0;
+    for (const auto & entry : impl->bounded_caches) {
+        const size_t bytes=entry.cache->layout().allocation.bytes;
+        if (bytes>SIZE_MAX-persistent_cache_bytes) return false;
+        persistent_cache_bytes+=bytes;
+    }
+    output.persistent_cache_bytes=persistent_cache_bytes;
     output.publication_stage_bytes=impl->staging_bytes;
     if (output.persistent_cache_bytes > output.unused_bytes || impl->staging_bytes > output.unused_bytes-output.persistent_cache_bytes) return false;
     output.unused_bytes-=output.persistent_cache_bytes+impl->staging_bytes;

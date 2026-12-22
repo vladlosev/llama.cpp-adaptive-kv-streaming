@@ -229,7 +229,8 @@ bool ggml_cuda_mmq_workspace_plan(const ggml_tensor * a,const ggml_tensor * b,co
             a->ne[0]!=b->ne[0] || dst->ne[0]!=a->ne[1] || dst->ne[1]!=b->ne[1] ||
             dst->ne[2]!=b->ne[2] || dst->ne[3]!=b->ne[3]) return false;
     const auto precision=ggml_prec_get_acc(dst);
-    if (precision!=GGML_PREC_UNDEFINED && precision!=GGML_PREC_F32 && precision!=GGML_PREC_Q8 && precision!=GGML_PREC_Q4) return false;
+    if (precision!=GGML_PREC_UNDEFINED && precision!=GGML_PREC_F16 && precision!=GGML_PREC_F32 &&
+            precision!=GGML_PREC_BF16 && precision!=GGML_PREC_Q8 && precision!=GGML_PREC_Q4) return false;
     const bool fallback=ggml_cuda_mmq_needs_fallback(a->ne[1]);
     const auto requested=ggml_prec_get_src(dst,1);
     if (!ggml_cuda_mmq_prec_src1_supported(requested)) return false;

@@ -285,7 +285,8 @@ private:
     std::unique_ptr<llama_context_memory_loan> reserve_region(size_t bytes,const llama_memory_bounded_kv_layout * layout,
         llama_context_memory_create_result * admission = nullptr,bool recurrent = false);
     bool release_staging() noexcept;
-    bool release_region(bool cache,bool recurrent = false) noexcept;
+    bool release_bounded_cache(uint64_t resource) noexcept;
+    bool release_region(bool cache,bool recurrent = false,uint64_t resource = 0) noexcept;
     struct implementation;
     explicit llama_context_memory(std::unique_ptr<implementation> impl);
     std::unique_ptr<implementation> impl;
