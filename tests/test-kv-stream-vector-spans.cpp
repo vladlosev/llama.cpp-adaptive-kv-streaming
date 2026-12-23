@@ -2932,7 +2932,7 @@ int main(int argc, char ** argv) {
                 if (!t.assert_true(ggml_kv_stream_workspace_query(ops,backend.get(),decoded,
                         ggml_kv_stream_workspace_kind::prefill,native_bytes))) return;
                 ggml_kv_stream_layout chunk;
-                if (!t.assert_true(ggml_kv_stream_layout_make(decoded.shape,2048,chunk).status == ggml_kv_stream_status::success)) return;
+                if (!t.assert_true(ggml_kv_stream_layout_make(decoded.shape,32768,chunk).status == ggml_kv_stream_status::success)) return;
                 const size_t expected = native_bytes+(queries >= 128 ? chunk.bytes : 0);
                 t.out << "prefill-preparation-quote width=" << width << " queries=" << queries << " context=" << tokens
                     << " native=" << native_bytes << " actual=" << encoded_bytes << " expected=" << expected << '\n';

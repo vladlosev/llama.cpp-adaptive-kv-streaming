@@ -15,7 +15,9 @@
 
 #include <atomic>
 #include <cmath>
+#include <cerrno>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -29,12 +31,22 @@ using plan_status = ggml_cuda_kv_stream_plan_status;
 using kernel_family = ggml_cuda_kv_stream_kernel_family;
 using execution_style = ggml_cuda_kv_stream_execution_style;
 
+static size_t prepared_prefill_chunk_tokens() {
+    const char * value = std::getenv("LLAMA_KV_STREAM_PREFILL_CHUNK");
+    if (!value || !*value) return 32768;
+    char * end = nullptr;
+    errno = 0;
+    const unsigned long parsed = std::strtoul(value,&end,10);
+    if (errno || *end || parsed < 2048 || parsed > 262144 || parsed%256) return 32768;
+    return size_t(parsed);
+}
+
 static bool prepared_prefill_layout(int32_t key, int32_t value, int64_t heads, uint32_t queries,
         int64_t width, ggml_kv_stream_layout & output) {
     if (queries < 128 || key < 0 || key >= GGML_TYPE_COUNT || value < 0 || value >= GGML_TYPE_COUNT ||
             (!ggml_is_quantized(ggml_type(key)) && !ggml_is_quantized(ggml_type(value)))) return false;
     ggml_kv_stream_layout next;
-    if (ggml_kv_stream_layout_make({GGML_TYPE_F16,GGML_TYPE_F16,width,width,heads,256,128},2048,next).status !=
+    if (ggml_kv_stream_layout_make({GGML_TYPE_F16,GGML_TYPE_F16,width,width,heads,256,128},prepared_prefill_chunk_tokens(),next).status !=
             ggml_kv_stream_status::success || next.k_bytes > INT32_MAX/2 || next.v_bytes > INT32_MAX/2) return false;
     output = next;
     return true;
@@ -1088,8 +1100,9 @@ static bool prepared_resume_spans(ggml_backend_t backend, const ggml_tensor * op
         tensor.data = nullptr;
         decoded.src[plane+1] = &tensor;
     }
+    const size_t stage_tokens = prepared_prefill_chunk_tokens();
     for (size_t token = first; token < end;) {
-        const size_t count = std::min(size_t(2048),end-token);
+        const size_t count = std::min(stage_tokens,end-token);
         size_t cursor = token;
         for (size_t i = 0; i < view.count && cursor < token+count; ++i) {
             const auto & source = view.spans[i];

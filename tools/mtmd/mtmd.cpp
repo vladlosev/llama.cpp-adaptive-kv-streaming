@@ -1779,7 +1779,8 @@ struct mtmd_weight_operation {
         if (!ctx || ctx->weight_busy) return;
         if (ctx->weight_residency) {
             if (!ctx->weight_residency->begin(ctx->weight_residency->generation())) return;
-        } else if (!ctx->weights) {
+        } else if (!ctx->weights && ctx->models.v) {
+            // Audio-only and generation-only projectors have no managed vision weights.
             return;
         }
         ctx->weight_busy = entered = true;

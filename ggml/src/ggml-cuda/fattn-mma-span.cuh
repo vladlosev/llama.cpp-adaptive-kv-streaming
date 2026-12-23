@@ -201,6 +201,8 @@ static __device__ __forceinline__ void ggml_cuda_fattn_prefetch_encoded_tile(
                     const unsigned int dst_shared = shared+row*stage_pitch+16*k;
                     if ((reinterpret_cast<uintptr_t>(src)&15) == 0 && (dst_shared&15) == 0)
                         cp_async_cg_16<64>(dst_shared,src);
+                    else if ((reinterpret_cast<uintptr_t>(src)&7) == 0 && (dst_shared&7) == 0)
+                        ggml_cuda_memcpy_1<16,8>(destination,src);
                     else ggml_cuda_memcpy_1<16,2>(destination,src);
                 }
             }
@@ -213,7 +215,11 @@ static __device__ __forceinline__ void ggml_cuda_fattn_prefetch_encoded_tile(
         for (int row = thread; row < rows; row += nthreads) {
             const char * source = source_row(row);
             char * destination = staging+row*stage_pitch+chunks*16;
-            if (source && (reinterpret_cast<uintptr_t>(source+chunks*16)&1) == 0 && (tail&1) == 0) {
+            if (source && tail >= 8 && (reinterpret_cast<uintptr_t>(source+chunks*16)&7) == 0 &&
+                    (reinterpret_cast<uintptr_t>(destination)&7) == 0) {
+                ggml_cuda_memcpy_1<8,8>(destination,source+chunks*16);
+                for (int i = 8; i < tail; ++i) destination[i] = source[chunks*16+i];
+            } else if (source && (reinterpret_cast<uintptr_t>(source+chunks*16)&1) == 0 && (tail&1) == 0) {
                 const short * src = reinterpret_cast<const short *>(source+chunks*16);
                 short * dst = reinterpret_cast<short *>(destination);
                 for (int i = 0; i < tail/2; ++i) dst[i] = src[i];

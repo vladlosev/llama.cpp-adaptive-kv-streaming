@@ -548,7 +548,7 @@ static void check_prefill_requirements(ggml_backend_t backend,int queries,ggml_t
     if (!get || !get() || get()->version < 12 || !get()->prefill_workspace ||
             !get()->prefill_workspace(backend,key,value,12,2,uint32_t(queries),262144,bytes))
         throw std::runtime_error("prefill span requirements rejected: width="+std::to_string(queries));
-    if (!bytes || bytes > 64*1024*1024)
+    if (!bytes || bytes > 128*1024*1024)
         throw std::runtime_error("prefill span requirements contain unbounded conversion planes");
 }
 

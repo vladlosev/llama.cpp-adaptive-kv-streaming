@@ -432,7 +432,9 @@ int main(int argc,char ** argv) {
         for (size_t active : {257u,24577u}) for (uint32_t queries : {1u,3u,4u}) {
             t.out << "proxy pair=" << ggml_type_name(pair.first) << '/' << ggml_type_name(pair.second)
                   << " active=" << active << " queries=" << queries << '\n';
-            serial_workspace_fixture f(backend.get(),{},512,32768,2,4,32,128,pair.first,pair.second);
+            // Quantized prefill needs the conversion chunk; F16 keeps a small arena to exercise read-only H2D copies.
+            serial_workspace_fixture f(backend.get(),{},512,32768,2,4,32,
+                pair.first == GGML_TYPE_F16 ? 128 : 512,pair.first,pair.second);
             const llama_memory_cache_format format{pair.first,pair.second,512,512,4,false};
             const auto bytes=f.model->device_grant_bytes();
             auto reader=llama_kv_stream_read_proxy::create(*f.model,*f.owner,1,format,32,4);

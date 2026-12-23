@@ -1064,7 +1064,8 @@ static bool mma_span_launch_make_dimension(
     const auto * mask = dst->src[3];
     if (!q || !k || !v || !mask || dst->src[4] ||
             q->type != GGML_TYPE_F32 ||
-            !ggml_cuda_kv_stream_kernel(k->type,v->type,uint32_t(DKQ)) ||
+            // Head-512 spans use the runtime kernel, which reuses native head-256 pair admission.
+            !ggml_cuda_kv_stream_kernel(k->type,v->type,DKQ == 512 ? 256u : uint32_t(DKQ)) ||
             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
             dst->ne[0] != DV || dst->ne[1] != q->ne[2] || dst->ne[2] != q->ne[1] || dst->ne[3] != 1 ||
             q->ne[0] != DKQ || v->ne[0] != DV ||
